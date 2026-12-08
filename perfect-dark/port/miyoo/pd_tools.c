@@ -10,7 +10,8 @@
  *
  * PD_PROF=1: the sampling profiler of the Ocarina of Time and Majora's Mask ports (ITIMER_PROF, 1 kHz of process CPU
  * time, a histogram of the interrupted PC and LR); every 600 frames the top entries and /proc/self/maps go to
- * data/prof.txt (PD_PROF_OUT=<file> elsewhere). PD_PROF_FROM=<frame>: samples from that frame on. PD_PROF_CORE=<n>:
+ * data/prof.txt (PD_PROF_OUT=<file> elsewhere). PD_PROF_FROM=<frame>: samples from that frame on, PD_PROF_TO=<frame>:
+ * until that frame (then one last write). PD_PROF_CORE=<n>:
  * only the samples taken on that core (0: the game thread's). Report: ocarina-of-time/port/tools/handheld/
  * prof_report.py prof.txt build/miyoo/ntsc-final/pd.arm (the same build).
  */
@@ -99,7 +100,7 @@ typedef struct {
 static ProfSlot sPcHist[PROF_SLOTS], sLrHist[PROF_SLOTS];
 static volatile uint32_t sSamples, sDropped;
 static int sProfOn = -1;
-static long sProfFrames, sProfFrom;
+static long sProfFrames, sProfFrom, sProfTo;
 static volatile int sCounting = 1;
 static int sCore = -1;
 
@@ -173,7 +174,7 @@ static void prof_dump(void)
 	rename(tmp, prof_path());
 }
 
-static void prof_exit(void) { if (sProfOn > 0) prof_dump(); }
+static void prof_exit(void) { if (sProfOn > 0 && !(sProfTo > 0 && sProfFrames >= sProfTo)) prof_dump(); }
 
 static void prof_init(void)
 {
@@ -182,6 +183,7 @@ static void prof_init(void)
 	if (!sProfOn) return;
 	if ((e = getenv("PD_PROF_CORE")) != NULL) sCore = atoi(e);
 	if ((e = getenv("PD_PROF_FROM")) != NULL) { sProfFrom = atol(e); sCounting = sProfFrom <= 0; }
+	if ((e = getenv("PD_PROF_TO")) != NULL) sProfTo = atol(e);
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_sigaction = prof_handler;
@@ -204,8 +206,13 @@ void pdToolsFrame(void)
 	static int sHash = -1;
 	if (sProfOn < 0) prof_init();
 	if (sProfOn > 0) {
-		if (++sProfFrames >= sProfFrom) sCounting = 1;
-		if (sProfFrames % 600 == 0) prof_dump();
+		++sProfFrames;
+		if (sProfTo > 0 && sProfFrames >= sProfTo) {
+			if (sCounting) { sCounting = 0; prof_dump(); }
+		} else {
+			if (sProfFrames >= sProfFrom) sCounting = 1;
+			if (sProfFrames % 600 == 0) prof_dump();
+		}
 	}
 	if (sHash < 0) { const char *e = getenv("PD_FRAMEHASH"); sHash = e && e[0] == '1'; }
 	if (sHash > 0) {
