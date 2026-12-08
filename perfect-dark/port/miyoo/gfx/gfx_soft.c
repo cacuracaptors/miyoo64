@@ -4840,7 +4840,7 @@ typedef struct {
     SoftTex tex, gtex;
     SplitJob sj;               /* tlSplit for the worker: its alpha_rows result, its span-skip counts */
     uint32_t v0, vend;         /* the vertex ring: first and one-past-last (monotonic counters) */
-    int ntris, ylo, ep, h;
+    int ntris, ylo, ep, h, cat;
 } AqJob;
 static AqJob sAq[AQ_N] SAVESTATE_EXCLUDE;
 static SoftVtx sAqVtx[AQ_VTX] SAVESTATE_EXCLUDE;
@@ -4852,6 +4852,11 @@ static volatile int sAqStopReq SAVESTATE_EXCLUDE;
 static volatile int sAqCut SAVESTATE_EXCLUDE;
 static volatile uint32_t sAqAck SAVESTATE_EXCLUDE;
 static uint32_t sAqHelpJobs SAVESTATE_EXCLUDE;
+/* the log's pixels by kind of draw (both threads): 3D opaque, 3D blended with the depth test, 3D blended without it,
+ * the 2D phase's triangles (not its sprites) -- which kind a transparency shortcut would have to win on */
+static uint64_t sCatG[4] SAVESTATE_EXCLUDE, sLogCat[4] SAVESTATE_EXCLUDE;
+static volatile uint32_t sCatW[4] SAVESTATE_EXCLUDE;
+static inline int aq_cat(void) { return !sPhase3D ? 3 : !sUseAlpha ? 0 : sDepthTest ? 1 : 2; }
 static uint64_t sAqLogHelp SAVESTATE_EXCLUDE;
 /* a stretch of queueing: from the first batch queued after a drain to the next drain. The worker's idle time counts
  * for the split row only inside one (outside, the game thread is doing what only it does: 2D, the frame's end). */
@@ -4910,6 +4915,7 @@ static void aq_run(AqJob *j, int rowhi) {
     }
     tlRowLo = 0; tlRowHi = 0x7fffffff; tlSplit = NULL; tlRv = &gRv; tlRx = &gRx;
     sAqWPx += px;
+    sCatW[j->cat] += px;
 }
 static void aq_worker(void *unused) {
     (void)unused;
@@ -4964,7 +4970,8 @@ static void aq_drain_at(int line) {
                 tlRv = &j->rv; tlRx = &j->rx; tlSplit = &sj; tlRowLo = m;
                 for (int i = 0; i < j->ntris; i++) {
                     const uint32_t k = (j->v0 + (uint32_t)i * 3u) % AQ_VTX;
-                    raster_tri(&sAqVtx[k], &sAqVtx[k + 1], &sAqVtx[k + 2], true);
+                    const int px = raster_tri(&sAqVtx[k], &sAqVtx[k + 1], &sAqVtx[k + 2], true);
+                    if (px > 0) sCatG[j->cat] += (uint32_t)px;
                 }
                 tlRowLo = 0; tlSplit = NULL; tlRv = &gRv; tlRx = &gRx;
                 sAqHelpJobs++;
@@ -5037,7 +5044,7 @@ static bool aq_push(const SoftVtx *v, size_t ntris, int ylo) {
     const bool used = sCurShader && (sCurShader->cc.used_textures[0] || sCurShader->cc.used_textures[1]);
     j->sj.arows = used && tex->valid ? alpha_rows(sBoundTex[0], tex) : NULL;
     j->sj.ylo = ylo;
-    j->ylo = ylo; j->h = sH; j->ntris = (int)ntris; j->v0 = v0; j->vend = vend;
+    j->ylo = ylo; j->h = sH; j->cat = aq_cat(); j->ntris = (int)ntris; j->v0 = v0; j->vend = vend;
     memcpy(&sAqVtx[v0 % AQ_VTX], v, (size_t)nv * sizeof(SoftVtx));
     j->ep = sAqEp < 0 ? 0 : sAqEp;
     sAqVHead = vend;
@@ -5073,6 +5080,7 @@ static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t
         for (size_t i = 0; i < ntris; i++) {
             const int px = raster_tri(&v[i * 3], &v[i * 3 + 1], &v[i * 3 + 2], true);
             if (px >= 0) { (*tris)++; *spanpx += (uint32_t)px; }
+            if (px > 0) sCatG[aq_cat()] += (uint32_t)px;
             if ((*pollwork += (uint32_t)(px > 0 ? px : 0) + 64u) >= 8192u && poll != NULL) { *pollwork = 0; *away += poll(); }
         }
         tlRowHi = 0x7fffffff;
@@ -5099,6 +5107,7 @@ static void aq_frame_end(void) {
     }
     sAqLogWait += w; sAqLogIdle += id; sAqLogJobs += sAqJobs; sAqLogDrains += sAqDrains; sAqLogSync += sAqSync;
     sAqLogHelp += sAqHelpJobs; sAqHelpJobs = 0;
+    for (int c = 0; c < 4; c++) { sLogCat[c] += sCatG[c] + sCatW[c]; sCatG[c] = 0; sCatW[c] = 0; }
     sAqLogFrac += sAqFrac[0]; sAqLogFull += sAqFullUs; sAqLogEps += (uint64_t)(sAqEp + 1); sAqLogFrames++;
     if (sAqLogFrames >= 600) {
         const double k = 1.0 / sAqLogFrames;
@@ -5110,6 +5119,9 @@ static void aq_frame_end(void) {
                  sAqLogFrames, sAqLogJobs * k, sAqLogHelp * k, sAqLogSync * k, sAqLogDrains * k, sAqLogEps * k, sAqLogWait * k / 1000.0,
                  sAqLogFull * k / 1000.0, sAqLogIdle * k / 1000.0, sAqLogFrac * k * 100.0 / 65536.0,
                  sAqFrac[1] * 100.0 / 65536.0, sAqFrac[2] * 100.0 / 65536.0, sites);
+        port_log("ASYNC px a frame: 3D opaque %.0f, 3D blended (depth test) %.0f, 3D blended (no depth test) %.0f, 2D-phase triangles %.0f\n",
+                 sLogCat[0] * k, sLogCat[1] * k, sLogCat[2] * k, sLogCat[3] * k);
+        memset(sLogCat, 0, sizeof(sLogCat));
         sAqLogWait = sAqLogIdle = sAqLogJobs = sAqLogDrains = sAqLogSync = sAqLogFrac = sAqLogFull = sAqLogEps = sAqLogHelp = 0;
         sAqLogFrames = 0;
         memset(sAqSiteLine, 0, sizeof(sAqSiteLine)); memset(sAqSiteUs, 0, sizeof(sAqSiteUs)); memset(sAqSiteN, 0, sizeof(sAqSiteN));
@@ -5821,6 +5833,7 @@ static void gfx_soft_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t 
             if (sPhase3D)
                 for (int k = 0; k < cnt; k++)
                     if (res[k] >= 0) { gfx_soft_tris++; gfx_soft_span_px += (uint32_t)res[k]; }
+            for (int k = 0; k < cnt; k++) if (res[k] > 0) sCatG[aq_cat()] += (uint32_t)res[k]; /* (the share drawn here) */
             done += (size_t)cnt;
         }
         v += done * 3;
@@ -5851,6 +5864,9 @@ static void gfx_soft_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t 
          * (2D-phase) batches, whose time lands in PROF_R2D, and counting their
          * pixels here understated the GFX3D line's ns/px (round 13). */
         if (sPhase3D && px >= 0) { gfx_soft_tris++; gfx_soft_span_px += (uint32_t)px; }
+#if defined(MIYOO)
+        if (px > 0) sCatG[aq_cat()] += (uint32_t)px;
+#endif
         /* a long frame lets the audio thread run: a poll per ~8k pixels or ~128 triangles of work */
         if ((sPollWork += (uint32_t)(px > 0 ? px : 0) + 64u) >= 8192u && hh_rsp_poll != NULL) { sPollWork = 0; away += hh_rsp_poll(); }
         {
