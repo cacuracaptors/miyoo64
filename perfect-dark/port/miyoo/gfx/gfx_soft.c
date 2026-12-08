@@ -4857,6 +4857,19 @@ static uint32_t sAqHelpJobs SAVESTATE_EXCLUDE;
 static uint64_t sCatG[4] SAVESTATE_EXCLUDE, sLogCat[4] SAVESTATE_EXCLUDE;
 static volatile uint32_t sCatW[4] SAVESTATE_EXCLUDE;
 static inline int aq_cat(void) { return !sPhase3D ? 3 : !sUseAlpha ? 0 : sDepthTest ? 1 : 2; }
+/* the log's 2D (a HUD layer for the 2D engine?): the sprite calls' time and count, the screen effects' calls, and how
+ * many frames drew the very same 2D as the frame before (a hash of every sprite, its texture's pixels' address -- a new
+ * upload is a new address -- and the state the 2D path reads) */
+static uint32_t s2dHash SAVESTATE_EXCLUDE = 2166136261u, s2dPrev SAVESTATE_EXCLUDE;
+static uint32_t s2dUs SAVESTATE_EXCLUDE, s2dCalls SAVESTATE_EXCLUDE, s2dSpr SAVESTATE_EXCLUDE, sFxN SAVESTATE_EXCLUDE,
+    sFxUs SAVESTATE_EXCLUDE;
+static uint64_t sLog2dUs SAVESTATE_EXCLUDE, sLog2dCalls SAVESTATE_EXCLUDE, sLog2dSpr SAVESTATE_EXCLUDE,
+    sLog2dSame SAVESTATE_EXCLUDE, sLogFxN SAVESTATE_EXCLUDE, sLogFxUs SAVESTATE_EXCLUDE, sLog2dAny SAVESTATE_EXCLUDE;
+static inline uint32_t h2d(uint32_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    return h;
+}
 static uint64_t sAqLogHelp SAVESTATE_EXCLUDE;
 /* a stretch of queueing: from the first batch queued after a drain to the next drain. The worker's idle time counts
  * for the split row only inside one (outside, the game thread is doing what only it does: 2D, the frame's end). */
@@ -5089,6 +5102,9 @@ static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t
 }
 /* the frame's end: the split row moved toward the side that waited less, the log line now and then */
 static void aq_frame_end(void) {
+    sLog2dUs += s2dUs; sLog2dCalls += s2dCalls; sLog2dSpr += s2dSpr; sLogFxN += sFxN; sLogFxUs += sFxUs;
+    if (s2dCalls || sFxN) { sLog2dAny++; if (s2dHash == s2dPrev) sLog2dSame++; }
+    s2dPrev = s2dHash; s2dHash = 2166136261u; s2dUs = s2dCalls = s2dSpr = sFxN = sFxUs = 0;
     if (sAqOn <= 0) return;
     aq_stop();
     if (sAqInEpoch) { sAqInEpoch = false; __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL); }
@@ -5122,6 +5138,10 @@ static void aq_frame_end(void) {
         port_log("ASYNC px a frame: 3D opaque %.0f, 3D blended (depth test) %.0f, 3D blended (no depth test) %.0f, 2D-phase triangles %.0f\n",
                  sLogCat[0] * k, sLogCat[1] * k, sLogCat[2] * k, sLogCat[3] * k);
         memset(sLogCat, 0, sizeof(sLogCat));
+        port_log("ASYNC 2D a frame: sprite calls %.1f sprites %.1f time %.2f ms | screen effects %.1f | frames with 2D %llu, the same 2D as the frame before %llu\n",
+                 sLog2dCalls * k, sLog2dSpr * k, sLog2dUs * k / 1000.0, sLogFxN * k, (unsigned long long)sLog2dAny,
+                 (unsigned long long)sLog2dSame);
+        sLog2dUs = sLog2dCalls = sLog2dSpr = sLogFxN = sLogFxUs = sLog2dAny = sLog2dSame = 0;
         sAqLogWait = sAqLogIdle = sAqLogJobs = sAqLogDrains = sAqLogSync = sAqLogFrac = sAqLogFull = sAqLogEps = sAqLogHelp = 0;
         sAqLogFrames = 0;
         memset(sAqSiteLine, 0, sizeof(sAqSiteLine)); memset(sAqSiteUs, 0, sizeof(sAqSiteUs)); memset(sAqSiteN, 0, sizeof(sAqSiteN));
@@ -5984,6 +6004,16 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num
     const bool modulate = !sCurShader || sCurShader->cc.num_inputs > 0;
     sNatDirty = true; /* gfx_pc switches to the 2D phase before calling us */
     PROF_BEGIN();
+#if defined(MIYOO)
+    {
+        const uint32_t st[6] = { (uint32_t)(uintptr_t)(tex ? tex->px : NULL), (uint32_t)sUseAlpha | (uint32_t)sTexAdd << 1 |
+                                 (uint32_t)modulate << 2 | (uint32_t)sForceAIn << 3 | (uint32_t)sALerp << 4,
+                                 (uint32_t)sALerpK, (uint32_t)(uintptr_t)sCurShader, (uint32_t)(sScX0 | sScY0 << 16),
+                                 (uint32_t)(sScX1 | sScY1 << 16) };
+        s2dHash = h2d(h2d(s2dHash, st, sizeof(st)), buf_vbo, num_sprites * 2 * sizeof(Vtx2D));
+        s2dCalls++; s2dSpr += (uint32_t)num_sprites;
+    }
+#endif
 
     for (size_t s = 0; s < num_sprites; s++) {
         const Vtx2D *a = &q[s*2+0], *b = &q[s*2+1];
@@ -6234,6 +6264,9 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num
             }
         }
     }
+#if defined(MIYOO)
+    s2dUs += port_time_us() - _pt0;
+#endif
     PROF_END(PROF_R2D);
 }
 
@@ -6541,6 +6574,9 @@ void gfx_soft_scr_blend(int slot, float x0, float y0, float x1, float y1, float 
     extern int gfx_pc_frame_w(void);
     if (slot < 0 || slot > 1 || !sScr[slot] || a <= 0 || x1 <= x0 || y1 <= y0) return;
     def_resolve_all();
+#if defined(MIYOO)
+    sFxN++; s2dHash = h2d(s2dHash, "scr", 3);
+#endif
     target_ready();
     if (sScrW[slot] != sW || sScrH[slot] != sH) return; /* the target changed size since: skip a frame */
     extern int gfx_pc_frame_h(void); /* the frame's own rows (PD: 220 in play), as gfx_pc.c maps everything else */
@@ -6579,6 +6615,9 @@ void gfx_soft_scr_blend(int slot, float x0, float y0, float x1, float y1, float 
 void gfx_soft_modulate_rect(float x0, float y0, float x1, float y1, int r, int g, int b) {
     extern int gfx_pc_frame_w(void);
     def_resolve_all();
+#if defined(MIYOO)
+    sFxN++; s2dHash = h2d(s2dHash, "mod", 3);
+#endif
     target_ready();
     extern int gfx_pc_frame_h(void); /* the frame's own rows (PD: 220 in play), as gfx_pc.c maps everything else */
     const int fw = gfx_pc_frame_w() > 0 ? gfx_pc_frame_w() : 320, fh = gfx_pc_frame_h() > 0 ? gfx_pc_frame_h() : fw * 3 / 4;
@@ -6758,6 +6797,9 @@ void gfx_scegu_set_ui_mode(bool on) {
 void gfx_soft_draw_bg(const void *img, int img_w, int img_h, int fmt, const uint8_t *tlut, int x0, int y0, int x1,
                       int y1, float u0, float v0, float dudx, float dvdy) {
     def_resolve_all();
+#if defined(MIYOO)
+    sFxN++; s2dHash = h2d(s2dHash, "bg", 2);
+#endif
     if (!img || img_w <= 0 || img_h <= 0) return;
     if (fmt == 1 && !tlut) return;
     if (x0 < sScX0) x0 = sScX0; if (y0 < sScY0) y0 = sScY0;

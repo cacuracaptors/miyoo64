@@ -188,6 +188,17 @@ void videoEndFrame(void)
 				g_StageNum, frames, iv, perfMaxIntervalUs / 1000.0, rd, perfMaxRenderUs / 1000.0,
 				au, sl, iv - rd - au - sl > 0 ? iv - rd - au - sl : 0.0, aud, memLine());
 		}
+		if (on) { /* GFXT: where the render's time went these 60 frames (running sums' differences), ms a frame */
+			extern volatile uint32_t gPdPresBlitUs;
+			static u32 last[PROF_COUNT], lastBlit, lastFlip;
+			const u32 blit = gPdPresBlitUs, flip = gPortProfFlipUs;
+			sysLogPrintf(LOG_NOTE, "GFXT r3d %.2f r2d %.2f comp %.2f clr %.2f pres(copy) %.2f | present thread: blit %.2f flip %.2f ms",
+				(gPortProfFrame[PROF_R3D] - last[PROF_R3D]) / 60000.0, (gPortProfFrame[PROF_R2D] - last[PROF_R2D]) / 60000.0,
+				(gPortProfFrame[PROF_COMP] - last[PROF_COMP]) / 60000.0, (gPortProfFrame[PROF_CLR] - last[PROF_CLR]) / 60000.0,
+				(gPortProfFrame[PROF_PRES] - last[PROF_PRES]) / 60000.0, (blit - lastBlit) / 60000.0, (flip - lastFlip) / 60000.0);
+			memcpy(last, gPortProfFrame, sizeof(last));
+			lastBlit = blit; lastFlip = flip;
+		}
 		perfN = 0;
 		perfRenderUs = perfMaxRenderUs = perfIntervalUs = perfMaxIntervalUs = 0;
 		g_PerfAudioUs = g_PerfSleepUs = 0;
