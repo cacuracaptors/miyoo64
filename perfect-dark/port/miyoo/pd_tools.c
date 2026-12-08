@@ -226,4 +226,34 @@ void pdToolsFrame(void)
 		}
 		n++;
 	}
+	/* PD_SHOTS=<frame>,<frame>,...: those finished pictures as data/shot_<frame>.ppm (PD_SHOTS_DIR=<dir> elsewhere),
+	 * to compare two settings over the same replay by eye */
+	static int sShots = -1;
+	static u32 sShotAt[32], sShotN, sShotFrame;
+	if (sShots < 0) {
+		const char *e = getenv("PD_SHOTS");
+		sShots = 0;
+		for (; e && *e && sShotN < 32; ) {
+			sShotAt[sShotN++] = (u32)strtoul(e, (char **)&e, 10);
+			sShots = 1;
+			if (*e == ',') e++; else break;
+		}
+	}
+	if (sShots > 0) {
+		for (u32 i = 0; i < sShotN; i++) {
+			if (sShotAt[i] != sShotFrame) continue;
+			int w = 0, h = 0;
+			const uint32_t *p = gfx_soft_get_framebuffer(&w, &h);
+			const char *d = getenv("PD_SHOTS_DIR");
+			char path[512];
+			snprintf(path, sizeof(path), "%s/shot_%u.ppm", d && d[0] ? d : (getenv("PD_DATA") ? getenv("PD_DATA") : "."), sShotFrame);
+			FILE *f = p && w > 0 && h > 0 ? fopen(path, "wb") : NULL;
+			if (f) {
+				fprintf(f, "P6\n%d %d\n255\n", w, h);
+				for (int k = 0; k < w * h; k++) { const uint8_t c[3] = { (uint8_t)(p[k] >> 16), (uint8_t)(p[k] >> 8), (uint8_t)p[k] }; fwrite(c, 1, 3, f); }
+				fclose(f);
+			}
+		}
+		sShotFrame++;
+	}
 }
