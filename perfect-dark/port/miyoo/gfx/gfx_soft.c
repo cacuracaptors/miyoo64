@@ -5301,8 +5301,56 @@ static void __attribute__((noinline)) tj_mark_batch(const SoftVtx *v, size_t num
         }
     }
 }
+/* PD_MBLURCACHE (2026-12-08, cacuracaptors, MIT): the menus' blurred background (menu.c menuRenderBackgroundLayer1:
+ * the blur picture stretched over the screen three times, translucent, bilinear: ~40% of a menu frame at 1500 MHz) is
+ * the same picture every frame while the menu is open, so it is drawn once and kept. menu.c brackets those passes with
+ * tags carrying a key (the capture's generation, menugfx.c videoCaptureBlur, and which background); at the closing tag
+ * the target's pixels inside the scissor are kept, and while the next opening tag brings the same key (and the target,
+ * its size and the scissor are the same) the passes' triangles are skipped and the kept pixels put back. The first
+ * pass is opaque over the whole screen (alpha 255), so the result never depends on what was below: the picture is the
+ * same. PD_MBLURCACHE=0 in the game: no tags, the passes every frame. */
+static uint32_t *sMbBuf SAVESTATE_EXCLUDE;
+static int sMbW SAVESTATE_EXCLUDE, sMbH SAVESTATE_EXCLUDE, sMbSc[4] SAVESTATE_EXCLUDE;
+static const uint32_t *sMbFb SAVESTATE_EXCLUDE;
+static uint32_t sMbKey SAVESTATE_EXCLUDE = 0xFFFFFFFFu, sMbPending SAVESTATE_EXCLUDE;
+static bool sMbOpen SAVESTATE_EXCLUDE, sMbSkip SAVESTATE_EXCLUDE;
+static void def_resolve_all(void);
+void gfx_soft_mblur_tag(uint32_t v) {
+    if (v != 0xFFFFu) { /* the passes start */
+        def_resolve_all();
+        target_ready();
+        sMbOpen = true;
+        sMbPending = v;
+        sMbSkip = sMbBuf != NULL && sMbKey == v && sMbW == sW && sMbH == sH && sMbFb == sFB && sMbSc[0] == sScX0 &&
+                  sMbSc[1] == sScY0 && sMbSc[2] == sScX1 && sMbSc[3] == sScY1;
+        return;
+    }
+    if (!sMbOpen) return;
+    sMbOpen = false;
+    def_resolve_all();
+    target_ready();
+    const int x0 = imax(sScX0, 0), x1 = imin(sScX1, sW), y0 = imax(sScY0, 0), y1 = imin(sScY1, sH);
+    if (x1 <= x0 || y1 <= y0) { sMbSkip = false; return; }
+    if (sMbSkip) { /* the kept picture back */
+        sMbSkip = false;
+        for (int y = y0; y < y1; y++) memcpy(sFB + y * sW + x0, sMbBuf + y * sW + x0, (size_t)(x1 - x0) * 4);
+        if (!sUnified) { if (sPhase3D) { sIntDirty = true; sIntClean = false; } else sNatDirty = true; }
+        return;
+    }
+    if (sMbW != sW || sMbH != sH || !sMbBuf) {
+        free(sMbBuf);
+        sMbBuf = (uint32_t *)malloc((size_t)sW * sH * 4);
+        sMbW = sMbBuf ? sW : 0; sMbH = sMbBuf ? sH : 0;
+        if (!sMbBuf) { sMbKey = 0xFFFFFFFFu; return; }
+    }
+    for (int y = y0; y < y1; y++) memcpy(sMbBuf + y * sW + x0, sFB + y * sW + x0, (size_t)(x1 - x0) * 4);
+    sMbKey = sMbPending; sMbFb = sFB;
+    sMbSc[0] = sScX0; sMbSc[1] = sScY0; sMbSc[2] = sScX1; sMbSc[3] = sScY1;
+}
+
 static void gfx_soft_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t num_tris) {
     (void)buf_vbo_len;
+    if (sMbSkip) return; /* PD_MBLURCACHE: the kept menu background goes back at its closing tag */
     PROF_BEGIN();
     const SoftVtx *v = (const SoftVtx *)buf_vbo;
     target_ready();
@@ -5518,6 +5566,7 @@ bool gfx_soft_2d_bilin SAVESTATE_EXCLUDE;
 static int sBilin2DOn SAVESTATE_EXCLUDE = -1;
 static int s2dSkip SAVESTATE_EXCLUDE = -1; /* GE_2DSKIP (see the sprite loop) */
 void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num_sprites) {
+    if (sMbSkip) return; /* PD_MBLURCACHE */
     def_resolve_all(); /* deferred backgrounds: before anything drawn outside raster_tri */
     (void)buf_vbo_len;
     const Vtx2D *q = (const Vtx2D *)buf_vbo;
