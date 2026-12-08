@@ -135,6 +135,10 @@ void videoEndFrame(void)
 		}
 		frameRenderUs += sysGetMicroseconds() - t0;
 	}
+	{
+		extern void pdToolsFrame(void); /* pd_tools.c: PD_PROF, PD_FRAMEHASH */
+		pdToolsFrame();
+	}
 	perfRenderUs += frameRenderUs;
 	if (frameRenderUs > perfMaxRenderUs) perfMaxRenderUs = frameRenderUs;
 	{
