@@ -1104,15 +1104,21 @@ static __thread bool tlAlphaOff, tlCvgMixed;
 /* PD_ASYNC (the batch queue, after batch_raster): every queued batch's rows drawn before what follows reads or writes
  * the target outside raster_tri, a texture in place, or the deferred backgrounds' marks (aq_drain); the queue's worker
  * stopped before the second core is handed anything else (aq_stop). */
-static void aq_drain(void);
+static void aq_drain_at(int line);
+#define aq_drain() aq_drain_at(__LINE__) /* (the line: the log's waits by where they happened) */
 static void aq_stop(void);
+static void def_resolve_all_at(int line);
+#define def_resolve_all() def_resolve_all_at(__LINE__)
 #define SPANSKIP_ADD(n)                                                                                 \
     do {                                                                                                \
         if (tlSplit) { tlSplit->skip_spans++; tlSplit->skip_px += (uint32_t)(n); }                      \
         else { gfx_soft_spanskip_spans++; gfx_soft_spanskip_px += (uint32_t)(n); }                      \
     } while (0)
 #else
-static inline void aq_drain(void) {}
+#define aq_drain() ((void)0)
+#define aq_drain_at(l) ((void)(l))
+static void def_resolve_all_at(int line);
+#define def_resolve_all() def_resolve_all_at(__LINE__)
 static inline void aq_stop(void) {}
 #endif
 static const AlphaRows *alpha_rows(uint32_t id, const SoftTex *t) {
@@ -4834,19 +4840,34 @@ typedef struct {
     SoftTex tex, gtex;
     SplitJob sj;               /* tlSplit for the worker: its alpha_rows result, its span-skip counts */
     uint32_t v0, vend;         /* the vertex ring: first and one-past-last (monotonic counters) */
-    int ntris, ylo;
+    int ntris, ylo, ep;
 } AqJob;
 static AqJob sAq[AQ_N] SAVESTATE_EXCLUDE;
 static SoftVtx sAqVtx[AQ_VTX] SAVESTATE_EXCLUDE;
 static uint32_t sAqHead SAVESTATE_EXCLUDE, sAqVHead SAVESTATE_EXCLUDE;            /* the game thread's */
 static volatile uint32_t sAqTail SAVESTATE_EXCLUDE, sAqVTail SAVESTATE_EXCLUDE;   /* the worker's */
 static volatile int sAqStopReq SAVESTATE_EXCLUDE;
+/* a stretch of queueing: from the first batch queued after a drain to the next drain. The worker's idle time counts
+ * for the split row only inside one (outside, the game thread is doing what only it does: 2D, the frame's end). */
+static volatile uint32_t sAqEpoch SAVESTATE_EXCLUDE, sAqEpochT SAVESTATE_EXCLUDE;
+static bool sAqInEpoch SAVESTATE_EXCLUDE;
 static bool sAqRunning SAVESTATE_EXCLUDE;
 static int sAqOn SAVESTATE_EXCLUDE = -1, sAqFixed SAVESTATE_EXCLUDE = -1;
-static uint32_t sAqFrac SAVESTATE_EXCLUDE = 32768u; /* the split row, a fraction of the target's height (16.16) */
-/* this frame: the game thread's waits (drains, a full ring), the worker's idle time, its pixels; the log's sums */
-static uint32_t sAqWaitUs SAVESTATE_EXCLUDE;
-static volatile uint32_t sAqIdleUs SAVESTATE_EXCLUDE, sAqWPx SAVESTATE_EXCLUDE;
+/* The split row, a fraction of the target's height (16.16), one per stretch of the frame (the k-th stretch since the
+ * frame began: the world, the gun after the mid-frame depth clear, ...): the work below the row is not spread alike in
+ * each. Fixed within a stretch (a row's batches stay one thread's), moved at the frame's end. */
+#define AQ_EP 8
+static uint32_t sAqFrac[AQ_EP] SAVESTATE_EXCLUDE = { 32768u, 32768u, 32768u, 32768u, 32768u, 32768u, 32768u, 32768u };
+static int sAqEp SAVESTATE_EXCLUDE = -1; /* this frame's current (last) stretch */
+/* this frame, by stretch: the game thread's waits (drains, a full ring), the worker's idle time inside it; its pixels;
+ * the log's sums; the waits by where they happened (aq_drain's line) */
+static uint32_t sAqWaitEp[AQ_EP] SAVESTATE_EXCLUDE, sAqFullUs SAVESTATE_EXCLUDE;
+static volatile uint32_t sAqIdleEp[AQ_EP] SAVESTATE_EXCLUDE, sAqWPx SAVESTATE_EXCLUDE;
+#define AQ_SITES 12
+static int sAqSiteLine[AQ_SITES] SAVESTATE_EXCLUDE;
+static uint64_t sAqSiteUs[AQ_SITES] SAVESTATE_EXCLUDE;
+static uint32_t sAqSiteN[AQ_SITES] SAVESTATE_EXCLUDE;
+static uint64_t sAqLogFull SAVESTATE_EXCLUDE, sAqLogEps SAVESTATE_EXCLUDE;
 static uint32_t sAqJobs SAVESTATE_EXCLUDE, sAqDrains SAVESTATE_EXCLUDE, sAqSync SAVESTATE_EXCLUDE;
 static uint64_t sAqLogWait SAVESTATE_EXCLUDE, sAqLogIdle SAVESTATE_EXCLUDE, sAqLogJobs SAVESTATE_EXCLUDE,
     sAqLogDrains SAVESTATE_EXCLUDE, sAqLogSync SAVESTATE_EXCLUDE, sAqLogFrac SAVESTATE_EXCLUDE;
@@ -4857,12 +4878,20 @@ static bool aq_on(void) {
         const char *e = getenv("PD_ASYNC"), *r = getenv("PD_ASYNC_ROW");
         sAqOn = !(e && e[0] == '0') && miyoo_worker_ready();
         if (r && r[0]) { sAqFixed = atoi(r); if (sAqFixed < 0) sAqFixed = 0; if (sAqFixed > 100) sAqFixed = 100; }
-        if (sAqFixed >= 0) sAqFrac = (uint32_t)sAqFixed * 65536u / 100u;
+        if (sAqFixed >= 0) for (int k = 0; k < AQ_EP; k++) sAqFrac[k] = (uint32_t)sAqFixed * 65536u / 100u;
         port_log("gfx_soft: PD_ASYNC %s%s\n", sAqOn ? "on" : "off", sAqFixed >= 0 ? " (fixed split row)" : "");
     }
     return sAqOn > 0;
 }
-static inline int aq_row(void) { return (int)(((uint32_t)sH * sAqFrac) >> 16); }
+/* a stretch begins (the first batch after a drain): its split row is fixed from here to the next drain */
+static void aq_epoch_begin(void) {
+    if (sAqInEpoch) return;
+    sAqInEpoch = true;
+    if (sAqEp < AQ_EP - 1) sAqEp++;
+    sAqEpochT = port_time_us();
+    __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL);
+}
+static inline int aq_row(void) { return (int)(((uint32_t)sH * sAqFrac[sAqEp < 0 ? 0 : sAqEp]) >> 16); }
 static void aq_run(AqJob *j) {
     tlRv = &j->rv; tlRx = &j->rx; tlSplit = &j->sj; tlRowLo = j->ylo;
     uint32_t px = 0;
@@ -4876,11 +4905,16 @@ static void aq_run(AqJob *j) {
 }
 static void aq_worker(void *unused) {
     (void)unused;
-    uint32_t t = sAqTail, idle0 = 0, n = 0;
+    uint32_t t = sAqTail, idle0 = 0, n = 0, ep0 = 0;
     bool idle = false;
     for (;;) {
         if (t != __atomic_load_n(&sAqHead, __ATOMIC_ACQUIRE)) {
-            if (idle) { sAqIdleUs += port_time_us() - idle0; idle = false; }
+            if (idle) { /* this stretch's part of the wait: a drain since it began ends the old stretch there */
+                const uint32_t now = port_time_us();
+                const uint32_t from = __atomic_load_n(&sAqEpoch, __ATOMIC_ACQUIRE) == ep0 ? idle0 : sAqEpochT;
+                if ((int32_t)(now - from) > 0) sAqIdleEp[sAq[t % AQ_N].ep] += now - from;
+                idle = false;
+            }
             AqJob *const j = &sAq[t % AQ_N];
             aq_run(j);
             t++;
@@ -4889,15 +4923,16 @@ static void aq_worker(void *unused) {
             continue;
         }
         if (__atomic_load_n(&sAqStopReq, __ATOMIC_ACQUIRE)) break;
-        if (!idle) { idle = true; idle0 = port_time_us(); n = 0; }
+        if (!idle) { idle = true; idle0 = port_time_us(); ep0 = __atomic_load_n(&sAqEpoch, __ATOMIC_ACQUIRE); n = 0; }
         split_relax();
         /* the present thread shares this core: past a long wait, let it in now and then */
         if ((++n & 1023u) == 0 && port_time_us() - idle0 >= POLL_IDLE_US) sched_yield();
     }
-    if (idle) sAqIdleUs += port_time_us() - idle0;
+    (void)idle; /* (a wait the stop ends: outside any stretch) */
 }
 /* the game thread: until the worker has drawn every queued batch */
-static void aq_drain(void) {
+static void aq_drain_at(int line) {
+    if (sAqInEpoch) { sAqInEpoch = false; __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL); }
     if (!sAqRunning || __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) == sAqHead) return;
     const uint32_t t0 = port_time_us();
     unsigned n = 0;
@@ -4905,8 +4940,11 @@ static void aq_drain(void) {
         split_relax();
         if (++n >= 200000u) { sched_yield(); n = 0; }
     }
-    sAqWaitUs += port_time_us() - t0;
+    const uint32_t w = port_time_us() - t0;
+    if (sAqEp >= 0) sAqWaitEp[sAqEp] += w;
     sAqDrains++;
+    for (int i = 0; i < AQ_SITES; i++)
+        if (sAqSiteLine[i] == line || sAqSiteLine[i] == 0) { sAqSiteLine[i] = line; sAqSiteUs[i] += w; sAqSiteN[i]++; break; }
 }
 static void aq_stop(void) {
     if (!sAqRunning) return;
@@ -4932,7 +4970,9 @@ static bool aq_push(const SoftVtx *v, size_t ntris, int ylo) {
             split_relax();
             if (++n >= 200000u) { sched_yield(); n = 0; }
         }
-        sAqWaitUs += port_time_us() - t0;
+        const uint32_t w = port_time_us() - t0;
+        sAqFullUs += w;
+        if (sAqEp >= 0) sAqWaitEp[sAqEp] += w;
     }
     AqJob *const j = &sAq[sAqHead % AQ_N];
     j->rv = *tlRv;
@@ -4962,6 +5002,7 @@ static bool aq_push(const SoftVtx *v, size_t ntris, int ylo) {
     j->sj.ylo = ylo;
     j->ylo = ylo; j->ntris = (int)ntris; j->v0 = v0; j->vend = vend;
     memcpy(&sAqVtx[v0 % AQ_VTX], v, (size_t)nv * sizeof(SoftVtx));
+    j->ep = sAqEp < 0 ? 0 : sAqEp;
     sAqVHead = vend;
     if (sCmNoZ < 0) sCmNoZ = !(getenv("GE_CMNOZ") && getenv("GE_CMNOZ")[0] == '0'); /* (as for a share) */
     __atomic_store_n(&sAqHead, sAqHead + 1, __ATOMIC_RELEASE);
@@ -4977,6 +5018,7 @@ static bool aq_push(const SoftVtx *v, size_t ntris, int ylo) {
  * queued (the caller draws it as before). */
 static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t *away, uint32_t (*poll)(void),
                     uint64_t *tris, uint64_t *spanpx) {
+    aq_epoch_begin();
     const int ym = aq_row();
     float y0 = v[0].y, y1 = v[0].y;
     bool nan = false;
@@ -5004,28 +5046,38 @@ static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t
 static void aq_frame_end(void) {
     if (sAqOn <= 0) return;
     aq_stop();
-    const uint32_t w = sAqWaitUs, id = sAqIdleUs;
-    if (sAqFixed < 0 && (sAqJobs > 0)) {
-        /* the worker waited (id) while the game thread did not: give it more rows (the row up), and the other way;
-         * a step of up to 1/32 of the height a frame, by the gap against ~4 ms */
-        const int32_t gap = (int32_t)w - (int32_t)id;
-        int32_t step = gap > 4000 ? 2048 : gap < -4000 ? -2048 : gap * 2048 / 4000;
-        int32_t f = (int32_t)sAqFrac + step;
+    if (sAqInEpoch) { sAqInEpoch = false; __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL); }
+    uint32_t w = 0, id = 0;
+    for (int k = 0; k <= sAqEp; k++) {
+        w += sAqWaitEp[k]; id += sAqIdleEp[k];
+        if (sAqFixed >= 0) continue;
+        /* the stretch's drain waited (the worker had rows left) against the worker's idle time inside it: the row
+         * moves toward the one that waited less, up to 1/32 of the height a frame (the gap against ~2 ms) */
+        const int32_t gap = (int32_t)sAqWaitEp[k] - (int32_t)sAqIdleEp[k];
+        const int32_t step = gap > 2000 ? 2048 : gap < -2000 ? -2048 : gap * 2048 / 2000;
+        int32_t f = (int32_t)sAqFrac[k] + step;
         if (f < 6554) f = 6554;   /* 10% */
         if (f > 62259) f = 62259; /* 95% */
-        sAqFrac = (uint32_t)f;
+        sAqFrac[k] = (uint32_t)f;
     }
     sAqLogWait += w; sAqLogIdle += id; sAqLogJobs += sAqJobs; sAqLogDrains += sAqDrains; sAqLogSync += sAqSync;
-    sAqLogFrac += sAqFrac; sAqLogFrames++;
+    sAqLogFrac += sAqFrac[0]; sAqLogFull += sAqFullUs; sAqLogEps += (uint64_t)(sAqEp + 1); sAqLogFrames++;
     if (sAqLogFrames >= 600) {
         const double k = 1.0 / sAqLogFrames;
-        port_log("ASYNC %u frames | queued %.1f sync %.1f drains %.1f a frame | game waits %.2f ms worker idle %.2f ms | split row %.0f%%\n",
-                 sAqLogFrames, sAqLogJobs * k, sAqLogSync * k, sAqLogDrains * k, sAqLogWait * k / 1000.0,
-                 sAqLogIdle * k / 1000.0, sAqLogFrac * k * 100.0 / 65536.0);
-        sAqLogWait = sAqLogIdle = sAqLogJobs = sAqLogDrains = sAqLogSync = sAqLogFrac = 0;
+        char sites[256]; int o = 0;
+        for (int i = 0; i < AQ_SITES && sAqSiteLine[i] && o < (int)sizeof(sites) - 40; i++)
+            o += snprintf(sites + o, sizeof(sites) - (size_t)o, " L%d %.2f/%.1f", sAqSiteLine[i], sAqSiteUs[i] * k / 1000.0, sAqSiteN[i] * k);
+        port_log("ASYNC %u frames | queued %.1f sync %.1f drains %.1f stretches %.1f a frame | game waits %.2f ms (ring full %.2f) "
+                 "worker idle %.2f ms | rows %.0f%% %.0f%% %.0f%% | waits ms/n by line:%s\n",
+                 sAqLogFrames, sAqLogJobs * k, sAqLogSync * k, sAqLogDrains * k, sAqLogEps * k, sAqLogWait * k / 1000.0,
+                 sAqLogFull * k / 1000.0, sAqLogIdle * k / 1000.0, sAqLogFrac * k * 100.0 / 65536.0,
+                 sAqFrac[1] * 100.0 / 65536.0, sAqFrac[2] * 100.0 / 65536.0, sites);
+        sAqLogWait = sAqLogIdle = sAqLogJobs = sAqLogDrains = sAqLogSync = sAqLogFrac = sAqLogFull = sAqLogEps = 0;
         sAqLogFrames = 0;
+        memset(sAqSiteLine, 0, sizeof(sAqSiteLine)); memset(sAqSiteUs, 0, sizeof(sAqSiteUs)); memset(sAqSiteN, 0, sizeof(sAqSiteN));
     }
-    sAqWaitUs = 0; sAqIdleUs = 0; sAqJobs = 0; sAqDrains = 0; sAqSync = 0;
+    for (int k = 0; k < AQ_EP; k++) { sAqWaitEp[k] = 0; sAqIdleEp[k] = 0; }
+    sAqEp = -1; sAqFullUs = 0; sAqJobs = 0; sAqDrains = 0; sAqSync = 0;
     gfx_soft_split_wpx += sAqWPx; sAqWPx = 0;
 }
 #endif
@@ -5528,8 +5580,8 @@ static void def_resolve_batch(const SoftVtx *v, size_t ntris) {
         def_resolve_rows((int)y0 - 1, iceilf(y1) + 1); /* raster_tri's rows lie inside [floor y0, ceil y1) */
     }
 }
-static void def_resolve_all(void) {
-    aq_drain(); /* (PD_ASYNC: called before everything that touches the target outside raster_tri) */
+static void def_resolve_all_at(int line) {
+    aq_drain_at(line); /* (PD_ASYNC: called before everything that touches the target outside raster_tri) */
     if (!sDefN) return;
     /* every target switch resolves first, so the batches' target is the current one; if not, draw
      * them on theirs (their raster reads no depth) */
@@ -5606,7 +5658,6 @@ static int sMbW SAVESTATE_EXCLUDE, sMbH SAVESTATE_EXCLUDE, sMbSc[4] SAVESTATE_EX
 static const uint32_t *sMbFb SAVESTATE_EXCLUDE;
 static uint32_t sMbKey SAVESTATE_EXCLUDE = 0xFFFFFFFFu, sMbPending SAVESTATE_EXCLUDE;
 static bool sMbOpen SAVESTATE_EXCLUDE, sMbSkip SAVESTATE_EXCLUDE;
-static void def_resolve_all(void);
 void gfx_soft_mblur_tag(uint32_t v) {
     if (v != 0xFFFFu) { /* the passes start */
         def_resolve_all();
