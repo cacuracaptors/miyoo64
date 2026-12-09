@@ -1066,7 +1066,7 @@ static inline int div255(int x) { return (x + 1 + (x >> 8)) >> 8; }
  * (every texel write bumps sTexGen, and texman_clear never resets it). GE_SPANSKIP=0: off. */
 /* 64 textures (round 18, MK64's finding): at 16 the Dam's explosions rescanned a sprite on 4.8%
  * of lookups (6,494 of 134,882); at 64, 176. ~66 KB. */
-#define AROWS_N 64
+#define AROWS_N 512 /* > PD_ASYNC's batches in flight (AQ_N: each holds its entry), at most one new one a batch */
 typedef struct AlphaRowsTag { uint32_t id, gen; int w, h, full; int16_t lo[256], hi[256]; } AlphaRows;
 static AlphaRows sARows[AROWS_N] SAVESTATE_EXCLUDE;
 static unsigned sARowsNext SAVESTATE_EXCLUDE;
@@ -1128,10 +1128,14 @@ static inline void aq_stop(void) {}
 static const AlphaRows *alpha_rows(uint32_t id, const SoftTex *t) {
     if (sSpanSkip < 0) { const char *e = getenv("GE_SPANSKIP"); sSpanSkip = !(e && e[0] == '0'); }
     if (!sSpanSkip || id == 0 || id >= MAX_TEXTURES || t->w > 4096 || t->h > 256) return NULL;
-    for (int i = 0; i < AROWS_N; i++)
-        if (sARows[i].id == id && sARows[i].gen == sTexGen[id] && sARows[i].w == t->w && sARows[i].h == t->h)
-            return sARows[i].full ? NULL : &sARows[i]; /* opaque in every texel: no span is ever clear */
-    AlphaRows *r = &sARows[sARowsNext++ % AROWS_N];
+    /* the texture's last entry (an index by id: the table grew for PD_ASYNC, a scan of it a batch would cost) */
+    static uint16_t sARowsIdx[MAX_TEXTURES] SAVESTATE_EXCLUDE; /* slot + 1, 0: none */
+    const int k = (int)sARowsIdx[id] - 1;
+    if (k >= 0 && sARows[k].id == id && sARows[k].gen == sTexGen[id] && sARows[k].w == t->w && sARows[k].h == t->h)
+        return sARows[k].full ? NULL : &sARows[k]; /* opaque in every texel: no span is ever clear */
+    const int slot = (int)(sARowsNext++ % AROWS_N);
+    AlphaRows *r = &sARows[slot];
+    sARowsIdx[id] = (uint16_t)(slot + 1);
     r->id = id; r->gen = sTexGen[id]; r->w = t->w; r->h = t->h;
     int full = 1;
     for (int y = 0; y < t->h; y++) {
@@ -4835,8 +4839,8 @@ static int batch_raster(const SoftVtx *v, int n, int *res, uint32_t *pollwork, u
  * entry looked up here (64 entries, at most one new one a batch, AQ_N batches in flight).
  * The split row follows the load frame by frame: the game thread's waits for the worker against the worker's idle time.
  * PD_ASYNC=0: off (batch_raster as before); PD_ASYNC_ROW=<percent>: a fixed split row (A/B, tests). */
-#define AQ_N 32                 /* batches in flight */
-#define AQ_VTX 12288            /* their vertices */
+#define AQ_N 256                /* batches in flight (< AROWS_N) */
+#define AQ_VTX 32768            /* their vertices (1 MB) */
 typedef struct {
     RastV rv;
     RastX rx;
