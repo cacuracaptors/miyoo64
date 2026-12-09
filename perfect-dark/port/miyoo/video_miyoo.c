@@ -92,6 +92,20 @@ s32 videoInit(void)
 	return 0;
 }
 
+/* PD_OVERLAP (gfx_soft.c): the renderer's frame start waits until the game's first use of the renderer this frame
+ * (its display list, a framebuffer copy or capture, a filter change) -- after mainTick's logic, which then runs while
+ * the second core finishes the last frame's rows. Everything the renderer sees happens in the same order as before. */
+static s32 sStartPending;
+static void startIfPending(void)
+{
+	if (sStartPending) {
+		sStartPending = 0;
+		const u64 t0 = sysGetMicroseconds();
+		gfx_start_frame();
+		frameRenderUs += sysGetMicroseconds() - t0;
+	}
+}
+
 void videoStartFrame(void)
 {
 	if (initDone) {
@@ -104,14 +118,21 @@ void videoStartFrame(void)
 		perfLastStart = now;
 		frameRenderUs = 0;
 		submitT0 = now;
-		gfx_start_frame();
-		frameRenderUs += sysGetMicroseconds() - submitT0;
+		extern int gfx_soft_overlap_on(void);
+		startIfPending(); /* (a frame that never used the renderer: its start now, before the next one's) */
+		if (gfx_soft_overlap_on()) {
+			sStartPending = 1;
+		} else {
+			gfx_start_frame();
+			frameRenderUs += sysGetMicroseconds() - submitT0;
+		}
 	}
 }
 
 void videoSubmitCommands(Gfx *cmds)
 {
 	if (initDone) {
+		startIfPending();
 		const u64 t0 = sysGetMicroseconds();
 		gfx_run(cmds);
 		frameRenderUs += sysGetMicroseconds() - t0;
@@ -123,6 +144,7 @@ void videoEndFrame(void)
 	if (!initDone) {
 		return;
 	}
+	startIfPending();
 	{
 		const u64 t0 = sysGetMicroseconds();
 		gfx_end_frame();
@@ -265,7 +287,8 @@ void videoSetCenterWindow(s32 center) { (void)center; }
  * under the PC port's keys. Texture filtering: 0 nearest, 1 bilinear, 2 (three point) as bilinear. */
 static s32 texFilter = 1;
 static f32 vidGlareBrightness = 1.f, vidOverexposureScale = 1.f;
-static void applyTexFilter(void) { extern int gfx_soft_bilinear; gfx_soft_bilinear = texFilter != 0; }
+static void startIfPending(void);
+static void applyTexFilter(void) { startIfPending(); extern int gfx_soft_bilinear; gfx_soft_bilinear = texFilter != 0; }
 u32 videoGetTextureFilter(void) { return texFilter; }
 s32 videoGetTextureFilter2D(void) { return 1; }
 u32 videoGetAnisotropicFilter(void) { return 0; }
@@ -346,6 +369,7 @@ void videoSetFramebuffer(s32 target) { (void)target; }
 void videoResetFramebuffer(void) {}
 void videoCopyFramebuffer(s32 dst, s32 src, s32 left, s32 top)
 {
+	startIfPending();
 	extern void gfx_soft_read_rgba16(int x, int y, int w, int h, uint8_t *dst);
 	int w, h;
 	uint8_t *px = videoFbPixels(dst, &w, &h);
@@ -370,6 +394,7 @@ u32 videoBlurGen(void) { return sBlurGen; }
 
 void videoCaptureBlur(u8 *dst, s32 w, s32 h)
 {
+	startIfPending();
 	sBlurGen++;
 	extern uint32_t *gfx_soft_get_framebuffer(int *w, int *h);
 	int fw = 0, fh = 0;

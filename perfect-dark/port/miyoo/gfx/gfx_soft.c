@@ -5101,12 +5101,27 @@ static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t
     return true;
 }
 /* the frame's end: the split row moved toward the side that waited less, the log line now and then */
-static void aq_frame_end(void) {
+/* PD_OVERLAP (2026-12-08): the frame's end leaves the queue running -- the worker finishes the frame's last rows while
+ * the game thread goes on (the present thread waits for them: gfx_soft_frame_wait; the next frame's start, deferred by
+ * video_miyoo.c to the frame's first renderer use, after the game's logic, stops it: aq_stop). Default off for now. */
+static int sOverlap SAVESTATE_EXCLUDE = -1;
+static bool sAqDeferred SAVESTATE_EXCLUDE;          /* the last frame's accounting waits for its rows (aq_account) */
+static uint32_t sAqFrameEnd SAVESTATE_EXCLUDE;       /* the queue's head at the last frame's end */
+int gfx_soft_overlap_on(void) {
+    if (sOverlap < 0) { const char *e = getenv("PD_OVERLAP"); sOverlap = e && e[0] == '1' && aq_on(); if (sOverlap) port_log("gfx_soft: PD_OVERLAP on\n"); }
+    return sOverlap > 0;
+}
+static void aq_account(void);
+static void aq_frame_end(bool ov) {
     sLog2dUs += s2dUs; sLog2dCalls += s2dCalls; sLog2dSpr += s2dSpr; sLogFxN += sFxN; sLogFxUs += sFxUs;
     if (s2dCalls || sFxN) { sLog2dAny++; if (s2dHash == s2dPrev) sLog2dSame++; }
     s2dPrev = s2dHash; s2dHash = 2166136261u; s2dUs = s2dCalls = s2dSpr = sFxN = sFxUs = 0;
     if (sAqOn <= 0) return;
+    if (ov && sAqRunning) { sAqFrameEnd = sAqHead; sAqDeferred = true; return; } /* (PD_OVERLAP) */
     aq_stop();
+    aq_account();
+}
+static void aq_account(void) {
     if (sAqInEpoch) { sAqInEpoch = false; __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL); }
     uint32_t w = 0, id = 0;
     for (int k = 0; k <= sAqEp; k++) {
@@ -6322,6 +6337,25 @@ static void nat_ready(void) {
 static void target_ready(void) { if (sFB == sNatFB) nat_ready(); }
 /* Presented image: always the native target (composited at end_frame). */
 uint32_t *gfx_soft_get_framebuffer(int *w, int *h) { aq_drain(); if (w) *w = sNatW; if (h) *h = sNatH; return sNatFB; }
+/* PD_OVERLAP: the present thread's -- the frame as it will be once the worker has drawn the rows queued before its
+ * end (gfx_soft_frame_wait, on the thread that reads it) */
+uint32_t *gfx_soft_get_framebuffer_nowait(int *w, int *h) { if (w) *w = sNatW; if (h) *h = sNatH; return sNatFB; }
+void gfx_soft_frame_wait(void) {
+#if defined(MIYOO)
+    unsigned n = 0;
+    while (sAqDeferred && (int32_t)(__atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) - sAqFrameEnd) < 0) {
+        split_relax();
+        if (++n >= 2000u) { sched_yield(); n = 0; }
+    }
+#endif
+}
+/* savestate.c, before a state is written or read: the worker idle */
+void gfx_savestate_quiesce(void) {
+#if defined(MIYOO)
+    aq_stop();
+    if (sAqDeferred) { sAqDeferred = false; aq_account(); }
+#endif
+}
 
 /* The 3D pass's size (the PERF line): native when unified, else the internal target. */
 void gfx_soft_get_internal_size(int *w, int *h) {
@@ -6338,7 +6372,8 @@ static void alloc_target(uint32_t **fb, uint16_t **zb, int *w, int *h, int nw, i
 }
 
 static void select_target(bool is3d) {
-    def_resolve_all(); /* the pending batches belong to the current target */
+    /* the pending batches belong to the current target; one target (unified): only the 3D phase's end reads it */
+    if (!sUnified || sDefN || (sPhase3D && !is3d) || sSkyPass) def_resolve_all();
     extern struct GfxDimensions gfx_current_dimensions;
     if (sPhase3D && !is3d && sUnified) tj_fill(); /* the 3D phase ends (not unified: gfx_scegu_set_phase, end_frame) */
     sPhase3D = is3d;
@@ -6429,7 +6464,8 @@ static void seed_internal_from_native(void) {
 /* gfx_pc direct-call: switch the draw target for the next batch. */
 void gfx_scegu_set_sky_pass(bool on);
 void gfx_scegu_set_phase(int is3d) {
-    def_resolve_all();
+    /* (PD_ASYNC: no drain for a call that changes nothing on the one target) */
+    if (!sUnified || sDefN || sSkyPass || (bool)is3d != sPhase3D) def_resolve_all();
     if ((bool)is3d == sPhase3D) return;
     if (sSkyPass) { sPhase3D = (bool)is3d; return; } /* unified: one target, stay on the sky buffer */
     if (!sUnified) { /* unified: everything is already on native, nothing to move */
@@ -6499,6 +6535,9 @@ void gfx_soft_set_pause_background_active(bool on) {
 
 static void gfx_soft_start_frame(void) {
     aq_stop();
+#if defined(MIYOO)
+    if (sAqDeferred) { sAqDeferred = false; aq_account(); } /* PD_OVERLAP: the last frame's, now its rows are in */
+#endif
 #if defined(MIYOO)
     { extern void gfx_miyoo_present_fence(void); gfx_miyoo_present_fence(); } /* the last frame taken (gfx_sdl12.c sPresSrc) */
 #endif
@@ -6729,6 +6768,7 @@ static void fill_edge_strip(void) {
     extern int gfx_pc_frame_w(void);
     if (sFillEdge < 0) { const char *e = getenv("GE_FILLEDGE"); sFillEdge = !(e && e[0] == '0'); }
     if (!sFillEdge || gfx_pc_frame_w() != 440 || sNatW != 240 || !sNatFB) return;
+    aq_drain(); /* (PD_OVERLAP: the end of the frame no longer drains) */
     const int w = sNatW, h = sNatH;
     int k = 0;
     for (; k <= 4; k++) { /* fully black columns at the right edge */
@@ -6756,7 +6796,14 @@ static void fill_edge_strip(void) {
     }
 }
 static void gfx_soft_end_frame(void) {
-    def_resolve_all();
+#if defined(MIYOO)
+    /* PD_OVERLAP: nothing below reads the target when the frame ends on the one target, in the 2D phase, with no
+     * deferred background or sky pass left (fill_edge_strip drains for its own reads) */
+    const bool ov = gfx_soft_overlap_on() && sUnified && !sPhase3D && !sSkyPass && !sDefN && !sNatStale;
+#else
+    const bool ov = false;
+#endif
+    if (!ov) def_resolve_all();
     if (sDefRest > 0) sDefRest--;
     else if (sDefMarkPx && sDefDrawPx * 4u > sDefMarkPx * 3u) sDefRest = DEF_REST;
     sDefMarkPx = sDefDrawPx = 0;
@@ -6770,8 +6817,8 @@ static void gfx_soft_end_frame(void) {
     select_target(false); /* leave native current for present/menu/dumps */
     fill_edge_strip();
 #if defined(MIYOO)
-    aq_frame_end(); /* PD_ASYNC: its worker loop ends with the frame, the split row moves */
-    if (miyoo_worker_ready()) split_stop(); /* the second core sleeps until the next frame's first big triangle */
+    aq_frame_end(ov); /* PD_ASYNC: its worker loop ends with the frame (PD_OVERLAP: later), the split row moves */
+    if (miyoo_worker_ready() && !sAqRunning) split_stop(); /* the second core sleeps until the next frame's first big triangle */
 #endif
 }
 static void gfx_soft_finish_render(void) { }
