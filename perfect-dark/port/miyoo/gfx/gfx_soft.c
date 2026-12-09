@@ -6070,6 +6070,85 @@ bool gfx_soft_rect_flip SAVESTATE_EXCLUDE; /* gfx_pc: the next rectangle is a G_
 bool gfx_soft_2d_bilin SAVESTATE_EXCLUDE;
 static int sBilin2DOn SAVESTATE_EXCLUDE = -1;
 static int s2dSkip SAVESTATE_EXCLUDE = -1; /* GE_2DSKIP (see the sprite loop) */
+/* PD_HUDNEON (2026-12-08): the 2D path's rows 8 pixels at a time. hud_combine: the general loop's combiner (rgb from
+ * the constant, the texel, or their product; alpha from the constant, the texel or their product; div255 is exact for
+ * these products) on a row of texels, leaving fa in the alpha byte -- the lerp, add, texel-alpha-as-colour and alpha-lerp
+ * modes per pixel as before; hud_blend: the reject (fa < amin keeps the pixel), the blend div255(s * fa + d * (255 -
+ * fa)) (fa 255 gives s) and the opaque store, the same integers as the per-pixel loops. PD_HUDOPAQUE=1 (a measure, NOT
+ * the game's picture): every pixel at or above amin stored as is, no blend. */
+#define HUD_CHUNK 256
+static int sHudNeon SAVESTATE_EXCLUDE = -1, sHudOpaque SAVESTATE_EXCLUDE = -1;
+typedef struct { int rgb, a; bool texa; int cr, cg, cb, ca; int lr, lg, lb; int k; } HudComb;
+static void hud_combine(uint32_t *t, int n, const HudComb *c) {
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (!c->texa && (c->rgb == 0 || c->rgb == 1 || c->rgb == 4) && c->a >= 1) {
+        const uint8x8_t kr = vdup_n_u8((uint8_t)c->cr), kg = vdup_n_u8((uint8_t)c->cg), kb = vdup_n_u8((uint8_t)c->cb);
+        const uint8x8_t ka = vdup_n_u8((uint8_t)c->ca);
+        const uint16x8_t one = vdupq_n_u16(1);
+#define HUD_D255(X) vshrn_n_u16(vaddq_u16(vsraq_n_u16((X), (X), 8), one), 8)
+        for (; i + 8 <= n; i += 8) {
+            uint8x8x4_t p = vld4_u8((const uint8_t *)(t + i)); /* B G R A */
+            const uint8x8_t ta = p.val[3];
+            if (c->rgb == 0) { p.val[0] = kb; p.val[1] = kg; p.val[2] = kr; }
+            else if (c->rgb == 4) {
+                p.val[0] = HUD_D255(vmull_u8(p.val[0], kb)); p.val[1] = HUD_D255(vmull_u8(p.val[1], kg));
+                p.val[2] = HUD_D255(vmull_u8(p.val[2], kr));
+            }
+            p.val[3] = c->a == 1 ? ka : c->a == 2 ? ta : HUD_D255(vmull_u8(ta, ka));
+            vst4_u8((uint8_t *)(t + i), p);
+        }
+#undef HUD_D255
+    }
+#endif
+    for (; i < n; i++) {
+        const uint32_t tv = t[i];
+        const int ta = (int)(tv >> 24);
+        const int fa = c->a == 0 ? c->k + ((c->ca - c->k) * ta) / 255 : c->a == 1 ? c->ca : c->a == 2 ? ta : div255(ta * c->ca);
+        const int tr = c->texa ? ta : (int)(tv >> 16) & 0xff, tg = c->texa ? ta : (int)(tv >> 8) & 0xff, tb = c->texa ? ta : (int)tv & 0xff;
+        int fr, fg, fb;
+        if (c->rgb == 0)      { fr = c->cr; fg = c->cg; fb = c->cb; }
+        else if (c->rgb == 1) { fr = tr; fg = tg; fb = tb; }
+        else if (c->rgb == 2) { fr = c->lr + ((c->cr - c->lr) * tr) / 255; fg = c->lg + ((c->cg - c->lg) * tg) / 255; fb = c->lb + ((c->cb - c->lb) * tb) / 255; }
+        else if (c->rgb == 3) { fr = tr + c->cr; fg = tg + c->cg; fb = tb + c->cb; if (fr > 255) fr = 255; if (fg > 255) fg = 255; if (fb > 255) fb = 255; }
+        else                  { fr = div255(tr * c->cr); fg = div255(tg * c->cg); fb = div255(tb * c->cb); }
+        t[i] = (uint32_t)(fa & 0xff) << 24 | (uint32_t)(fr & 0xff) << 16 | (uint32_t)(fg & 0xff) << 8 | (uint32_t)(fb & 0xff);
+    }
+}
+static void hud_blend(uint32_t *d, const uint32_t *s, int n, int amin, bool use_alpha, bool hop) {
+    int i = 0;
+    if (!use_alpha) { for (; i < n; i++) d[i] = s[i] | 0xFF000000u; return; }
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint8x8_t vmin = vdup_n_u8((uint8_t)(amin > 255 ? 255 : amin)), ff = vdup_n_u8(0xFF);
+    const uint16x8_t one = vdupq_n_u16(1);
+#define HUD_D255(X) vshrn_n_u16(vaddq_u16(vsraq_n_u16((X), (X), 8), one), 8)
+    if (amin <= 255)
+        for (; i + 8 <= n; i += 8) {
+            const uint8x8x4_t p = vld4_u8((const uint8_t *)(s + i));
+            const uint8x8x4_t q = vld4_u8((const uint8_t *)(d + i));
+            const uint8x8_t a = p.val[3], ia = vsub_u8(ff, a);
+            const uint8x8_t keep = vclt_u8(a, vmin); /* fa < amin: the pixel stays */
+            uint8x8x4_t o;
+            for (int c = 0; c < 3; c++) {
+                const uint8x8_t m = hop ? p.val[c] : HUD_D255(vmlal_u8(vmull_u8(p.val[c], a), q.val[c], ia));
+                o.val[c] = vbsl_u8(keep, q.val[c], m);
+            }
+            o.val[3] = vbsl_u8(keep, q.val[3], ff);
+            vst4_u8((uint8_t *)(d + i), o);
+        }
+#undef HUD_D255
+#endif
+    for (; i < n; i++) {
+        const uint32_t t = s[i];
+        const int ta = (int)(t >> 24);
+        if (ta < amin) continue;
+        if (ta >= 255 || hop) { d[i] = t | 0xFF000000u; continue; }
+        const uint32_t q = d[i];
+        const int dr = (q >> 16) & 0xff, dg = (q >> 8) & 0xff, db = q & 0xff;
+        d[i] = argb((uint8_t)div255((int)((t >> 16) & 0xff) * ta + dr * (255 - ta)), (uint8_t)div255((int)((t >> 8) & 0xff) * ta + dg * (255 - ta)),
+                    (uint8_t)div255((int)(t & 0xff) * ta + db * (255 - ta)), 255);
+    }
+}
 /* The sprites of one 2D call (Vtx2D pairs) with the current render state -- the game thread's, or a queued call's own
  * on the worker (PD_ASYNC: aq_run, type AQ_SPRITES; rflip: gfx_soft_rect_flip at the call) */
 static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip, bool bil2d) {
@@ -6229,6 +6308,14 @@ static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip, bool bi
             }
             continue;
         }
+        if (sHudNeon < 0) { const char *e = getenv("PD_HUDNEON"); sHudNeon = !(e && e[0] == '0'); }
+        if (sHudOpaque < 0) { const char *e = getenv("PD_HUDOPAQUE"); sHudOpaque = e && e[0] == '1'; }
+        const bool hop = sHudOpaque > 0;
+        HudComb hc;
+        hc.rgb = !rgb_tex ? 0 : !rgb_in ? 1 : sTexLerp ? 2 : sTexAdd ? 3 : 4;
+        hc.a = sALerp ? 0 : !a_tex ? 1 : !a_in ? 2 : 3;
+        hc.texa = rgb_texa; hc.cr = cr; hc.cg = cg; hc.cb = cb2; hc.ca = ca;
+        hc.lr = sLerpR; hc.lg = sLerpG; hc.lb = sLerpB; hc.k = sALerpK;
         for (int y = cy0; y < cy1; y++) {
             uint32_t *row = &sFB[y * sW];
             if (!tex) { /* solid rect */
@@ -6250,6 +6337,32 @@ static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip, bool bi
                                    : boxc ? box_row_cached(boxtmp, cx1 - cx0, sBoundTex[0], texpx, t16, trow_base, uf_row,
                                                            duf, tw, ws2, mu, use_alpha)
                                           : NULL;
+            /* PD_HUDNEON (2026-12-08, default on; =0: the per-pixel loops below): each row's texels gathered, the
+             * combiner and the blend 8 pixels at a time (hud_combine, hud_blend: the same integer results) */
+            if (sHudNeon > 0) {
+                const int n = cx1 - cx0;
+                if (boxc && texel_is_pixel) { hud_blend(row + cx0, boxrow, n, amin, use_alpha, hop); continue; }
+                if (plain) {
+                    const int iu0 = uf >> 16;
+                    if (duf == 65536 && iu0 >= 0 && iu0 + n <= tw) {
+                        hud_blend(row + cx0, (const uint32_t *)texpx + trow_base + iu0, n, amin, use_alpha, hop);
+                        continue;
+                    }
+                }
+                for (int x = cx0; x < cx1; ) {
+                    uint32_t tt[HUD_CHUNK];
+                    const int k = cx1 - x < HUD_CHUNK ? cx1 - x : HUD_CHUNK;
+                    for (int i = 0; i < k; i++, uf += duf)
+                        tt[i] = boxc ? boxrow[x - cx0 + i]
+                              : boxf ? texel_box(texpx, t16, trow_base, uf, duf, tw, ws2, mu, use_alpha)
+                              : mag2 ? bilerp(texpx, t16, tw, th, ws2, wt2, uf, vf_row, mu, mv)
+                                     : texel_at(texpx, t16, trow_base + wrapf(uf >> 16, tw, ws2, mu));
+                    if (!plain) hud_combine(tt, k, &hc);
+                    hud_blend(row + x, tt, k, amin, use_alpha, hop);
+                    x += k;
+                }
+                continue;
+            }
             if (boxc && texel_is_pixel) {
                 /* the averaged texel is the pixel: as the general loop below
                  * with no combiner work (white opaque input changes nothing) */
