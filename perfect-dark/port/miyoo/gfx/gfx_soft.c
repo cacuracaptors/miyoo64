@@ -6123,6 +6123,57 @@ static void hud_combine(uint32_t *t, int n, const HudComb *c) {
         t[i] = (uint32_t)(fa & 0xff) << 24 | (uint32_t)(fr & 0xff) << 16 | (uint32_t)(fg & 0xff) << 8 | (uint32_t)(fb & 0xff);
     }
 }
+/* PD_HUDNEON: bilerp for a run of k pixels on one row (v fixed: its two texel rows and fv once), the four texels of each
+ * pixel gathered, the two horizontal lerps and the vertical one 8 pixels at a time -- bilerp's integers (lerp2: per
+ * channel (x * (256 - f) + y * f) >> 8, horizontal first). Returns uf after the run. */
+static int32_t bilerp_run(uint32_t *out, int k, const void *px, bool i16, int w, int h, int ws, int wt, int32_t uf,
+                          int32_t duf, int32_t vf, int mu, int mv) {
+    const int32_t sv = vf - 0x8000;
+    const int fv = (sv >> 8) & 0xff;
+    const int iv0 = wrapf(sv >> 16, h, wt, mv), iv1 = wrapf((sv >> 16) + 1, h, wt, mv);
+    const int b0 = iv0 * w, b1 = iv1 * w;
+    uint32_t A[HUD_CHUNK], B[HUD_CHUNK], C[HUD_CHUNK], D[HUD_CHUNK];
+    uint8_t F[HUD_CHUNK];
+    const bool fast = ws == WRAP_REPEAT && mu >= 0 && !i16;
+    const uint32_t *p32 = (const uint32_t *)px;
+    for (int i = 0; i < k; i++, uf += duf) {
+        const int32_t su = uf - 0x8000;
+        F[i] = (uint8_t)((su >> 8) & 0xff);
+        int iu0, iu1;
+        if (fast) { iu0 = (su >> 16) & mu; iu1 = ((su >> 16) + 1) & mu; }
+        else { iu0 = wrapf(su >> 16, w, ws, mu); iu1 = wrapf((su >> 16) + 1, w, ws, mu); }
+        if (!i16) { A[i] = p32[b0 + iu0]; B[i] = p32[b0 + iu1]; C[i] = p32[b1 + iu0]; D[i] = p32[b1 + iu1]; }
+        else {
+            A[i] = texel_at(px, i16, b0 + iu0); B[i] = texel_at(px, i16, b0 + iu1);
+            C[i] = texel_at(px, i16, b1 + iu0); D[i] = texel_at(px, i16, b1 + iu1);
+        }
+    }
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint8x8_t vf8 = vdup_n_u8((uint8_t)fv);
+    for (; i + 8 <= k; i += 8) {
+        const uint8x8x4_t a = vld4_u8((const uint8_t *)(A + i)), b = vld4_u8((const uint8_t *)(B + i));
+        const uint8x8x4_t c = vld4_u8((const uint8_t *)(C + i)), d = vld4_u8((const uint8_t *)(D + i));
+        const uint8x8_t f = vld1_u8(F + i);
+        uint8x8x4_t o;
+        for (int ch = 0; ch < 4; ch++) {
+            /* x * (256 - f) + y * f = (x << 8) - x * f + y * f, exact modulo 2^16 (the result fits) */
+            const uint8x8_t te = vshrn_n_u16(vmlsl_u8(vmlal_u8(vshll_n_u8(a.val[ch], 8), b.val[ch], f), a.val[ch], f), 8);
+            const uint8x8_t ue = vshrn_n_u16(vmlsl_u8(vmlal_u8(vshll_n_u8(c.val[ch], 8), d.val[ch], f), c.val[ch], f), 8);
+            o.val[ch] = vshrn_n_u16(vmlsl_u8(vmlal_u8(vshll_n_u8(te, 8), ue, vf8), te, vf8), 8);
+        }
+        vst4_u8((uint8_t *)(out + i), o);
+    }
+#endif
+    for (; i < k; i++) {
+        const uint32_t a = A[i], b = B[i], c = C[i], d = D[i];
+        const int fu = F[i];
+        const uint32_t te = lerp2(a & 0x00FF00FFu, b & 0x00FF00FFu, fu), to = lerp2((a >> 8) & 0x00FF00FFu, (b >> 8) & 0x00FF00FFu, fu);
+        const uint32_t ue = lerp2(c & 0x00FF00FFu, d & 0x00FF00FFu, fu), uo = lerp2((c >> 8) & 0x00FF00FFu, (d >> 8) & 0x00FF00FFu, fu);
+        out[i] = lerp2(te, ue, fv) | (lerp2(to, uo, fv) << 8);
+    }
+    return uf;
+}
 static void hud_blend(uint32_t *d, const uint32_t *s, int n, int amin, bool use_alpha, bool hop) {
     int i = 0;
     if (!use_alpha) { for (; i < n; i++) d[i] = s[i] | 0xFF000000u; return; }
@@ -6363,6 +6414,8 @@ static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip, bool bi
                 for (int x = cx0; x < cx1; ) {
                     uint32_t tt[HUD_CHUNK];
                     const int k = cx1 - x < HUD_CHUNK ? cx1 - x : HUD_CHUNK;
+                    if (mag2 && !boxc && !boxf) uf = bilerp_run(tt, k, texpx, t16, tw, th, ws2, wt2, uf, duf, vf_row, mu, mv);
+                    else
                     for (int i = 0; i < k; i++, uf += duf)
                         tt[i] = boxc ? boxrow[x - cx0 + i]
                               : boxf ? texel_box(texpx, t16, trow_base, uf, duf, tw, ws2, mu, use_alpha)
