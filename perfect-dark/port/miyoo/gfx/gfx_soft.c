@@ -4848,11 +4848,11 @@ typedef struct {
     int type;                  /* AQ_TRIS, AQ_SPRITES, AQ_TJFILL, AQ_CLEARZ */
     bool whole;                /* every row the worker's (a sprite call, the crack fill, a depth clear, and what follows) */
     bool mark;                 /* AQ_TRIS whole: tj_mark_batch's marks drawn here, in order (GE_TJFILL) */
-    bool flip;                 /* AQ_SPRITES: gfx_soft_rect_flip at the call */
+    bool flip, bil2d;          /* AQ_SPRITES: gfx_soft_rect_flip and gfx_soft_2d_bilin at the call (gfx_pc sets both a call) */
 } AqJob;
 enum { AQ_TRIS, AQ_SPRITES, AQ_TJFILL, AQ_CLEARZ };
 /* (below the queue) */
-static void sprites_draw_any(const void *q, size_t n, bool rflip);
+static void sprites_draw_any(const void *q, size_t n, bool rflip, bool bil2d);
 static void tj_fill(void);
 static void tj_mark_do(const SoftVtx *v, size_t num_tris);
 static void aq_clearz(void);
@@ -4941,7 +4941,7 @@ static void aq_run(AqJob *j, int rowhi) {
     uint32_t px = 0;
     if (j->type != AQ_TRIS) {
         tlSplit = NULL; /* (the 2D path and the fills are not raster_tri's) */
-        if (j->type == AQ_SPRITES) sprites_draw_any(&sAqVtx[j->v0 % AQ_VTX], (size_t)j->ntris, j->flip);
+        if (j->type == AQ_SPRITES) sprites_draw_any(&sAqVtx[j->v0 % AQ_VTX], (size_t)j->ntris, j->flip, j->bil2d);
         else if (j->type == AQ_TJFILL) tj_fill();
         else aq_clearz();
         tlRowLo = 0; tlRowHi = 0x7fffffff; tlRv = &gRv; tlRx = &gRx;
@@ -5096,7 +5096,7 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
     j->type = type;
     j->whole = type != AQ_TRIS || sAqWhole;
     j->mark = type == AQ_TRIS && sAqMarkNext; sAqMarkNext = false;
-    { extern bool gfx_soft_rect_flip; j->flip = gfx_soft_rect_flip; }
+    { extern bool gfx_soft_rect_flip; extern bool gfx_soft_2d_bilin; j->flip = gfx_soft_rect_flip; j->bil2d = gfx_soft_2d_bilin != 0; }
     if (type != AQ_TRIS) sAqWhole = true;
     if (bytes) memcpy(&sAqVtx[v0 % AQ_VTX], v, bytes);
     j->ep = sAqEp < 0 ? 0 : sAqEp;
@@ -6068,7 +6068,7 @@ static int sBilin2DOn SAVESTATE_EXCLUDE = -1;
 static int s2dSkip SAVESTATE_EXCLUDE = -1; /* GE_2DSKIP (see the sprite loop) */
 /* The sprites of one 2D call (Vtx2D pairs) with the current render state -- the game thread's, or a queued call's own
  * on the worker (PD_ASYNC: aq_run, type AQ_SPRITES; rflip: gfx_soft_rect_flip at the call) */
-static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip) {
+static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip, bool bil2d) {
     const SoftTex *tex = (sCurShader && (sCurShader->cc.used_textures[0] || sCurShader->cc.used_textures[1]))
                              ? (sTexOverride ? sTexOverride : &sTex[sBoundTex[0]]) : NULL;
     if (tex && !tex->valid) tex = NULL;
@@ -6150,7 +6150,7 @@ static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip) {
         const bool texel_is_pixel = tex && rgb_tex && a_tex && !rgb_texa && !sALerp &&
                            ((!rgb_in && !a_in) || (!sTexAdd && !sTexLerp && cr == 255 && cg == 255 && cb2 == 255 && ca == 255));
         if (sBilin2DOn < 0) { const char *e = getenv("GE_2DBILIN"); sBilin2DOn = !(e && e[0] == '0'); }
-        const bool mag2 = tex && sBilin2DOn && gfx_soft_2d_bilin && !boxf &&
+        const bool mag2 = tex && sBilin2DOn && bil2d && !boxf &&
 #if PAL
                           !boxv &&
 #endif
@@ -6325,7 +6325,7 @@ static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip) {
 }
 #if defined(MIYOO)
 _Static_assert(sizeof(Vtx2D) == 16, "aq_push copies 32 bytes a sprite");
-static void sprites_draw_any(const void *q, size_t n, bool rflip) { sprites_draw((const Vtx2D *)q, n, rflip); }
+static void sprites_draw_any(const void *q, size_t n, bool rflip, bool bil2d) { sprites_draw((const Vtx2D *)q, n, rflip, bil2d); }
 /* PD_ASYNC: a 2D call goes to the worker (whole: AQ_SPRITES) while the queue runs, on the one target, with no
  * deferred background, sky pass, GE_PICK or trace, and no sprite that is a solid fill of the whole target (that one
  * becomes the deferred clear, sNatStale: the game thread's) */
@@ -6370,10 +6370,10 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num
 #endif
 
 #if defined(MIYOO)
-    if (queued) { target_ready(); if (!aq_push(AQ_SPRITES, q, num_sprites, 0)) { aq_drain(); sprites_draw(q, num_sprites, gfx_soft_rect_flip); } }
+    if (queued) { target_ready(); if (!aq_push(AQ_SPRITES, q, num_sprites, 0)) { aq_drain(); sprites_draw(q, num_sprites, gfx_soft_rect_flip, gfx_soft_2d_bilin != 0); } }
     else
 #endif
-    sprites_draw(q, num_sprites, gfx_soft_rect_flip);
+    sprites_draw(q, num_sprites, gfx_soft_rect_flip, gfx_soft_2d_bilin != 0);
 #if defined(MIYOO)
     s2dUs += port_time_us() - _pt0;
 #endif
