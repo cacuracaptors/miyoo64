@@ -2238,20 +2238,13 @@ static inline uint8x8_t lean_pair(uint32_t lo, uint32_t hi) {
         if (fa_src != 0 && !((a | b | c | d) >> 24)) continue;                                          \
         const uint8x8_t X8 = lean_pair(a, c), Y8 = lean_pair(b, d);                                     \
         LEAN_LERP2(X8, Y8)
-/* PD_HALFBLEND (halfb in scope): an odd column's texel is the even column's to its left when that one was fetched
- * (the texture at half the width across; NOT exact) */
 #define LEAN_CMB_LOOP(FA, ...)                                                                          \
-        { uint16x4_t hb_T = vdup_n_u16(0); const uint32_t *hb_at = NULL;                                \
         for (int i = -span; i < 0; i++, uf += duf, vf += dvf, zq += zdq, acc = vaddq_s32(acc, dacc)) {  \
             const int uz = clamp16_sh8(zq);                                                             \
             if (uz > ze[i] + zbias) continue;                                                           \
             uint16x4_t T;                                                                               \
             const int fa_src = (FA); (void)fa_src;                                                      \
-            if (halfb && hb_at == fe + i - 1) T = hb_T;                                                 \
-            else {                                                                                      \
-                __VA_ARGS__                                                                             \
-                if (halfb && !(((uintptr_t)(fe + i) >> 2) & 1)) { hb_T = T; hb_at = fe + i; }          \
-            }                                                                                           \
+            __VA_ARGS__                                                                                 \
             const uint16x4_t S = vmin_u16(vqshrun_n_s32(acc, 16), v255);                                \
             uint16x4_t M = lean_div255(vmul_u16(T, S));                                                 \
             const unsigned fa = FA == 0 ? vget_lane_u16(S, 3) : FA == 1 ? vget_lane_u16(T, 3) : vget_lane_u16(M, 3); \
@@ -2262,7 +2255,7 @@ static inline uint8x8_t lean_pair(uint32_t lo, uint32_t hi) {
             }                                                                                           \
             LEAN_TBL(M) LEAN_STORE(M)                                                                   \
             if (dmask) ze[i] = (uint16_t)uz;                                                            \
-        } }
+        }
 /* The blended K rows (VKA_SPAN_BODY's pixel, GE_LEANBLEND): F as LEAN_VK_LOOP (alpha lane included), fa the
  * texture's (FA 1: F's alpha) or the shade's (FA 0); below amin nothing is drawn; under 255 div255(F * fa + D *
  * (255 - fa)) per channel. */
@@ -2808,16 +2801,12 @@ static int sLeanAsm SAVESTATE_EXCLUDE = -1; /* default (and GE_LEANASM=0): LEAN_
  * alone without a depth test, draws no span here: BUILDLOG 2026-10-07.) */
 static int sSpanVec SAVESTATE_EXCLUDE = -1; /* GE_SPANVEC */
 static int sZSkip SAVESTATE_EXCLUDE = -1;   /* GE_ZSKIP */
-/* PD_HALFBLEND=1 (2026-12-08, an experiment, off by default): the blended lean rows (LEAN_CMB_LOOP: glass, smoke,
- * glows) fetch and filter the texture for every other column only (NOT exact; see LEAN_CMB_LOOP) */
-static int sHalfBlend SAVESTATE_EXCLUDE = -1;
 static inline __attribute__((always_inline)) void hot_row_lean_body(const HotTri *h, const int kind, const bool nl, const int PV,
                                                                     int idx, int x, int xe,
                                                                     float zf, float cr, float cg, float cb, float ca,
                                                                     float uw, float vw, float sw, float rw, float ckr,
                                                                     float ckg, float ckb, float cka) {
     const bool vk = kind == 1, blend = kind == 2; /* 0: texture x shade, 1: K + (S - K) * T, 2: texture x shade blended */
-    if (sHalfBlend < 0) { const char *e = getenv("PD_HALFBLEND"); sHalfBlend = e && e[0] == '1'; } /* (a benign race) */
     const int ws = h->ws, wt = h->wt;
     const uint16x4_t v255 = vdup_n_u16(255);
     const uint8x8_t lean_ix = vcreate_u8(0x0f0f0f0f0f040200ull); /* B G R from lanes 0..2, A from the 0xFF register */
@@ -3055,7 +3044,6 @@ static inline __attribute__((always_inline)) void hot_row_lean_body(const HotTri
             const bool tpair = h->tbilpair && mu > 0, bpair = h->bilpair; (void)tpair; (void)bpair;
             if (blend) {
                 const int zbias = h->zbias, amin = h->amin; const bool dmask = h->dmask;
-                const bool halfb = sHalfBlend > 0;
                 const int fsrc = !h->a_tex ? 0 : !h->a_in ? 1 : 2; /* fa: the shade's, the texel's or the product's alpha */
                 if (use_bilin) {
                     uf -= 0x8000; vf -= 0x8000;
@@ -3153,7 +3141,6 @@ static inline __attribute__((always_inline)) void hot_row_lean_body(const HotTri
             const int zbias = h->zbias, amin = h->amin; const bool dmask = h->dmask;
             const int fsrc = !h->a_tex ? 0 : !h->a_in ? 1 : 2;
             const int tws = tw;
-            const bool halfb = sHalfBlend > 0;
             uf -= 0x8000; vf -= 0x8000;
             if (fsrc == 2 && sLeanAsm > 0) { /* GE_LEANASM: the same loop, hand-scheduled (ge_lean_np2_cmb2) */
                 LeanAsmRow ar;
