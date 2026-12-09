@@ -54,6 +54,10 @@ static void PdPad_Init(void)
 
 s32 pdPadReplayOn(void)
 {
+	/* PD_PAD_REALCLOCK=1: a replay on the real clock (it drifts from the recording, but frames and sound run at
+	 * their real pace: the sound's dropouts, measured) */
+	const char *rc = getenv("PD_PAD_REALCLOCK");
+	if (rc && rc[0] == '1') return 0;
 	const char *a = getenv("PD_PAD_RECORD"), *b = getenv("PD_PAD_PLAY");
 	return (a && a[0]) || (b && b[0]);
 }

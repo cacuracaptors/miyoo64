@@ -6335,7 +6335,7 @@ static void sprites_draw_any(const void *q, size_t n, bool rflip, bool bil2d) { 
  * becomes the deferred clear, sNatStale: the game thread's) */
 static bool aq_sprites_ok(const Vtx2D *q, size_t n) {
     extern int gfx_trace_frames;
-    if (!sAqRunning || !aq_on() || !sUnified || sDefN || sSkyPass || sPickX >= 0 || gfx_trace_frames > 0 || n == 0) return false;
+    if (!sAqRunning || !gfx_soft_overlap_on() || !sUnified || sDefN || sSkyPass || sPickX >= 0 || gfx_trace_frames > 0 || n == 0) return false;
     const bool texd = sCurShader && (sCurShader->cc.used_textures[0] || sCurShader->cc.used_textures[1]) && sTex[sBoundTex[0]].valid;
     if (!texd)
         for (size_t i = 0; i < n; i++) {
@@ -6875,7 +6875,7 @@ static void aq_clearz(void) {
 }
 /* the crack fill (and the clear) to the worker, after the rows queued: the queue running on the one target, no
  * deferred background or sky pass */
-static bool aq_fill_ok(void) { return sAqRunning && aq_on() && sUnified && !sDefN && !sSkyPass; }
+static bool aq_fill_ok(void) { return sAqRunning && gfx_soft_overlap_on() && sUnified && !sDefN && !sSkyPass; } /* (with PD_OVERLAP only) */
 #endif
 void gfx_soft_clear_depth_mid(void) {
     if (!gfx_soft_depth_written) return;

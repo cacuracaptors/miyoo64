@@ -128,10 +128,13 @@ void audioSetFrameSteps(s32 steps)
 	else if (++sPeakAge >= 60 / (sPeakSteps > 0 ? sPeakSteps : 1)) { sPeakSteps--; sPeakAge = 0; }
 }
 
+/* PD_AUDSTEPS (default 2): 60 Hz steps of sound kept queued past the slowest recent frame */
+static s32 sAudSteps = -1;
 s32 audioFillMark(void)
 {
 	if (!fillOn()) return 1100;
-	const s32 m = (sPeakSteps + 2) * 368;
+	if (sAudSteps < 0) { const char *e = getenv("PD_AUDSTEPS"); sAudSteps = e && e[0] ? atoi(e) : 2; if (sAudSteps < 0) sAudSteps = 0; if (sAudSteps > 12) sAudSteps = 12; }
+	const s32 m = (sPeakSteps + sAudSteps) * 368;
 	return m > 1100 ? m : 1100;
 }
 
