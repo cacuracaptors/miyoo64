@@ -4882,6 +4882,10 @@ static inline int aq_cat(void) { return !sPhase3D ? 3 : !sUseAlpha ? 0 : sDepthT
 /* the log's 2D (a HUD layer for the 2D engine?): the sprite calls' time and count, the screen effects' calls, and how
  * many frames drew the very same 2D as the frame before (a hash of every sprite, its texture's pixels' address -- a new
  * upload is a new address -- and the state the 2D path reads) */
+/* the log's 2D pixels by path (game thread only): 0 solid, 1 flip, 2 box row (texel is pixel), 3 plain run, 4 box row,
+ * 5 box texel, 6 bilinear (magnified), 7 nearest */
+static uint32_t s2dPx[8] SAVESTATE_EXCLUDE;
+static uint64_t sLog2dPx[8] SAVESTATE_EXCLUDE;
 static uint32_t s2dHash SAVESTATE_EXCLUDE = 2166136261u, s2dPrev SAVESTATE_EXCLUDE;
 static uint32_t s2dUs SAVESTATE_EXCLUDE, s2dCalls SAVESTATE_EXCLUDE, s2dSpr SAVESTATE_EXCLUDE, sFxN SAVESTATE_EXCLUDE,
     sFxUs SAVESTATE_EXCLUDE;
@@ -5158,6 +5162,7 @@ int gfx_soft_overlap_on(void) {
 }
 static void aq_account(void);
 static void aq_frame_end(bool ov) {
+    for (int i = 0; i < 8; i++) { sLog2dPx[i] += s2dPx[i]; s2dPx[i] = 0; }
     sLog2dUs += s2dUs; sLog2dCalls += s2dCalls; sLog2dSpr += s2dSpr; sLogFxN += sFxN; sLogFxUs += sFxUs;
     if (s2dCalls || sFxN) { sLog2dAny++; if (s2dHash == s2dPrev) sLog2dSame++; }
     s2dPrev = s2dHash; s2dHash = 2166136261u; s2dUs = s2dCalls = s2dSpr = sFxN = sFxUs = 0;
@@ -5201,6 +5206,9 @@ static void aq_account(void) {
         port_log("ASYNC 2D a frame: sprite calls %.1f sprites %.1f time %.2f ms | screen effects %.1f | frames with 2D %llu, the same 2D as the frame before %llu\n",
                  sLog2dCalls * k, sLog2dSpr * k, sLog2dUs * k / 1000.0, sLogFxN * k, (unsigned long long)sLog2dAny,
                  (unsigned long long)sLog2dSame);
+        port_log("ASYNC 2D px a frame: solid %.0f flip %.0f boxrow-pixel %.0f plain-run %.0f boxrow %.0f boxtexel %.0f bilinear %.0f nearest %.0f\n",
+                 sLog2dPx[0] * k, sLog2dPx[1] * k, sLog2dPx[2] * k, sLog2dPx[3] * k, sLog2dPx[4] * k, sLog2dPx[5] * k, sLog2dPx[6] * k, sLog2dPx[7] * k);
+        memset(sLog2dPx, 0, sizeof(sLog2dPx));
         sLog2dUs = sLog2dCalls = sLog2dSpr = sLogFxN = sLogFxUs = sLog2dAny = sLog2dSame = 0;
         sAqLogWait = sAqLogIdle = sAqLogJobs = sAqLogDrains = sAqLogSync = sAqLogFrac = sAqLogFull = sAqLogEps = sAqLogHelp = 0;
         sAqLogFrames = 0;
@@ -6275,6 +6283,7 @@ static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip, bool bi
             const float dvdx = (v1 - v0) / (float)(x1 - x0), dudy = (u1 - u0) / (float)(y1 - y0);
             const float adv = dvdx < 0.0f ? -dvdx : dvdx, adu = dudy < 0.0f ? -dudy : dudy;
             const bool boxfl = gfx_soft_hud_box && ((adv > 1.02f && adv <= 3.0f) || (adu > 1.02f && adu <= 3.0f));
+            s2dPx[1] += (uint32_t)((cx1 - cx0) * (cy1 - cy0));
             for (int y = cy0; y < cy1; y++) {
                 uint32_t *row = &sFB[y * sW];
                 const float uu = u0 + (y - y0 + 0.5f) * dudy;
@@ -6316,6 +6325,7 @@ static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip, bool bi
         hc.a = sALerp ? 0 : !a_tex ? 1 : !a_in ? 2 : 3;
         hc.texa = rgb_texa; hc.cr = cr; hc.cg = cg; hc.cb = cb2; hc.ca = ca;
         hc.lr = sLerpR; hc.lg = sLerpG; hc.lb = sLerpB; hc.k = sALerpK;
+        if (!tex) s2dPx[0] += (uint32_t)((cx1 - cx0) * (cy1 - cy0));
         for (int y = cy0; y < cy1; y++) {
             uint32_t *row = &sFB[y * sW];
             if (!tex) { /* solid rect */
@@ -6341,6 +6351,7 @@ static void sprites_draw(const Vtx2D *q, size_t num_sprites, bool rflip, bool bi
              * combiner and the blend 8 pixels at a time (hud_combine, hud_blend: the same integer results) */
             if (sHudNeon > 0) {
                 const int n = cx1 - cx0;
+                s2dPx[(boxc && texel_is_pixel) ? 2 : (plain && duf == 65536) ? 3 : boxc ? 4 : boxf ? 5 : mag2 ? 6 : 7] += (uint32_t)n;
                 if (boxc && texel_is_pixel) { hud_blend(row + cx0, boxrow, n, amin, use_alpha, hop); continue; }
                 if (plain) {
                     const int iu0 = uf >> 16;
