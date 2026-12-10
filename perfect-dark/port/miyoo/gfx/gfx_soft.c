@@ -4978,6 +4978,41 @@ static bool aq_on(void) {
     }
     return sAqOn > 0;
 }
+/* Timeline (2026-12-10): where in the frame the second core waits. The worker's busy time (sTlBusy, its own); on the
+ * game thread the frame's first and last queued batch and the end of its worker loop (aq_frame_end). A line every
+ * 600 frames (TIMELINE): the gap from one frame's worker stop to the next frame's first batch (the game's logic and
+ * display-list work before any triangle: the worker sleeps), the render stretch first batch -> stop, the worker's busy
+ * share of it, and the tail from the last batch to the stop. */
+static volatile uint32_t sTlBusy SAVESTATE_EXCLUDE;
+static uint32_t sTlFirst SAVESTATE_EXCLUDE, sTlLast SAVESTATE_EXCLUDE, sTlPrevStop SAVESTATE_EXCLUDE, sTlPrevBusy SAVESTATE_EXCLUDE;
+static uint64_t sTlGap SAVESTATE_EXCLUDE, sTlRend SAVESTATE_EXCLUDE, sTlWBusy SAVESTATE_EXCLUDE, sTlTail SAVESTATE_EXCLUDE, sTlStopW SAVESTATE_EXCLUDE;
+static uint32_t sTlN SAVESTATE_EXCLUDE, sTlGapMax SAVESTATE_EXCLUDE, sTlGapH[6] SAVESTATE_EXCLUDE;
+static inline void tl_push(void) { const uint32_t now = port_time_us(); if (!sTlFirst) sTlFirst = now; sTlLast = now; }
+static void tl_frame(uint32_t tstop0, uint32_t tstop1) {
+    if (sTlFirst) {
+        if (sTlPrevStop) {
+            const uint32_t gap = sTlFirst - sTlPrevStop;
+            if (gap < 200000u) {
+                sTlGap += gap; if (gap > sTlGapMax) sTlGapMax = gap;
+                sTlGapH[gap < 2000 ? 0 : gap < 4000 ? 1 : gap < 6000 ? 2 : gap < 8000 ? 3 : gap < 12000 ? 4 : 5]++;
+                sTlRend += tstop1 - sTlFirst; sTlTail += tstop1 - sTlLast; sTlStopW += tstop1 - tstop0;
+                sTlWBusy += sTlBusy - sTlPrevBusy; sTlN++;
+            }
+        }
+        sTlPrevStop = tstop1; sTlPrevBusy = sTlBusy;
+    }
+    sTlFirst = 0;
+    if (sTlN >= 600) {
+        const double k = 1.0 / sTlN;
+        port_log("TIMELINE %u frames | gap stop -> first batch %.2f ms (max %.1f; <2 %u, 2-4 %u, 4-6 %u, 6-8 %u, 8-12 %u, 12+ %u) | "
+                 "render first batch -> stop %.2f ms, worker busy %.2f ms (%.0f%%) | last batch -> stop %.2f ms, stop wait %.2f ms\n",
+                 sTlN, sTlGap * k / 1000.0, sTlGapMax / 1000.0, sTlGapH[0], sTlGapH[1], sTlGapH[2], sTlGapH[3], sTlGapH[4], sTlGapH[5],
+                 sTlRend * k / 1000.0, sTlWBusy * k / 1000.0, sTlRend ? 100.0 * (double)sTlWBusy / (double)sTlRend : 0.0,
+                 sTlTail * k / 1000.0, sTlStopW * k / 1000.0);
+        sTlGap = sTlRend = sTlWBusy = sTlTail = sTlStopW = 0; sTlN = sTlGapMax = 0;
+        for (int i = 0; i < 6; i++) sTlGapH[i] = 0;
+    }
+}
 /* a stretch begins (the first batch after a drain): its split row is fixed from here to the next drain */
 static void aq_epoch_begin(void) {
     if (sAqInEpoch) return;
@@ -5053,7 +5088,9 @@ static void aq_worker(void *unused) {
                     __atomic_store_n(&sAqAckGen, g, __ATOMIC_RELEASE);
                 }
             }
+            const uint32_t tb0 = port_time_us();
             aq_run(j, rowhi, t);
+            sTlBusy += port_time_us() - tb0; /* (PD timeline: the worker's busy time) */
             t++;
             __atomic_store_n(&sAqVTail, j->vend, __ATOMIC_RELEASE);
             __atomic_store_n(&sAqTail, t, __ATOMIC_RELEASE);
@@ -5144,6 +5181,7 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
     const uint32_t nv = (uint32_t)((bytes + sizeof(SoftVtx) - 1) / sizeof(SoftVtx));
     if (bytes && (nv == 0 || nv > AQ_VTX / 2)) return false;
     if (!bytes && type <= AQ_SPRITES) return false;
+    tl_push();
     aq_epoch_begin();
     uint32_t v0 = sAqVHead;
     if (v0 % AQ_VTX + nv > AQ_VTX) v0 += AQ_VTX - v0 % AQ_VTX; /* contiguous: past the ring's end, from its start */
@@ -5264,7 +5302,9 @@ static void aq_frame_end(bool ov) {
     s2dPrev = s2dHash; s2dHash = 2166136261u; s2dUs = s2dCalls = s2dSpr = sFxN = sFxUs = 0;
     if (sAqOn <= 0) return;
     if (ov && sAqRunning) { sAqFrameEnd = sAqHead; sAqDeferred = true; return; } /* (PD_OVERLAP) */
+    const uint32_t tl0 = port_time_us();
     aq_stop();
+    tl_frame(tl0, port_time_us());
     aq_account();
 }
 static void aq_account(void) {
