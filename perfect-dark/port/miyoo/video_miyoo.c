@@ -407,7 +407,8 @@ void videoSetCenterWindow(s32 center) { (void)center; }
  * under the PC port's keys. Texture filtering: 0 nearest, 1 bilinear, 2 (three point) as bilinear. */
 static s32 texFilter = 1;
 static f32 vidGlareBrightness = 1.f, vidOverexposureScale = 1.f;
-static void applyTexFilter(void) { videoPipeSync();u32 videoGetTextureFilter(void) { return texFilter; }
+static void applyTexFilter(void) { videoPipeSync(); extern int gfx_soft_bilinear; gfx_soft_bilinear = texFilter != 0; }
+u32 videoGetTextureFilter(void) { return texFilter; }
 s32 videoGetTextureFilter2D(void) { return 1; }
 u32 videoGetAnisotropicFilter(void) { return 0; }
 u32 videoGetMaxAnisotropyLevel(void) { return 0; }
