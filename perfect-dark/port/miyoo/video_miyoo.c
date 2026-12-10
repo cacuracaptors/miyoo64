@@ -453,9 +453,10 @@ s32 videoFramebuffersSupported(void) { return 0; }
 
 /* The texture cache keys by content (gfx_pc.c), so freed or reused texture memory never serves
  * stale pixels: these need nothing. */
-void videoResetTextureCache(void) {}
-void videoFreeCachedTexture(const void *texptr) { (void)texptr; }
-void videoFreeCachedTextures(const void *start, const void *end) { (void)start; (void)end; }
+/* (PD_PIPE: the game calls these where it reuses texture or model memory: the frame in flight first) */
+void videoResetTextureCache(void) { videoPipeSync(); }
+void videoFreeCachedTexture(const void *texptr) { (void)texptr; videoPipeSync(); }
+void videoFreeCachedTextures(const void *start, const void *end) { (void)start; (void)end; videoPipeSync(); }
 
 void videoShutdown(void) {}
 
