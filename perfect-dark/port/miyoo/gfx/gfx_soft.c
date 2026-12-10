@@ -5016,6 +5016,10 @@ static uint32_t sTlFirst SAVESTATE_EXCLUDE, sTlLast SAVESTATE_EXCLUDE, sTlPrevSt
 static uint64_t sTlGap SAVESTATE_EXCLUDE, sTlRend SAVESTATE_EXCLUDE, sTlWBusy SAVESTATE_EXCLUDE, sTlTail SAVESTATE_EXCLUDE, sTlStopW SAVESTATE_EXCLUDE;
 static uint32_t sTlN SAVESTATE_EXCLUDE, sTlGapMax SAVESTATE_EXCLUDE, sTlGapH[6] SAVESTATE_EXCLUDE;
 uint32_t gfx_soft_tl_busy(void) { return sTlBusy; }
+/* PD_PIPE's PIPET line (video_miyoo.c): this frame's first queued batch (0: none yet) and its sky pass time so far */
+static uint32_t sSkyT0 SAVESTATE_EXCLUDE, sSkyUs SAVESTATE_EXCLUDE;
+uint32_t gfx_soft_tl_first(void) { return sTlFirst; }
+uint32_t gfx_soft_sky_us(void) { const uint32_t u = sSkyUs; sSkyUs = 0; return u; }
 static inline void tl_push(void) { const uint32_t now = port_time_us(); if (!sTlFirst) sTlFirst = now; sTlLast = now; }
 static void tl_frame(uint32_t tstop0, uint32_t tstop1) {
     if (sTlFirst) {
@@ -7550,6 +7554,7 @@ void gfx_scegu_set_sky_pass(bool on) {
         sSkyFull[4] = sScX0; sSkyFull[5] = sScY0; sSkyFull[6] = sScX1 - sScX0; sSkyFull[7] = sScY1 - sScY0;
         sFB = sSkyFB; sZB = sSkyZB; sW = sSkyW; sH = sSkyH;
         sSkyPass = true;
+        sSkyT0 = port_time_us();
         gfx_soft_set_viewport(sSkyFull[0], sSkyFull[1], sSkyFull[2], sSkyFull[3]);
         gfx_soft_set_scissor(sSkyFull[4], sSkyFull[5], sSkyFull[6], sSkyFull[7]);
     } else {
@@ -7557,6 +7562,7 @@ void gfx_scegu_set_sky_pass(bool on) {
         sSkyPass = false;
         sFB = sSkySaveFB; sZB = sSkySaveZB; sW = sSkySaveW; sH = sSkySaveH;
         sky_upscale();
+        sSkyUs += port_time_us() - sSkyT0;
         /* the full-resolution state, including any viewport/scissor set during the pass */
         sVpX = sSkyFull[0]; sVpY = sSkyFull[1]; sVpW = sSkyFull[2]; sVpH = sSkyFull[3];
         gfx_soft_set_scissor(sSkyFull[4], sSkyFull[5], sSkyFull[6], sSkyFull[7]);

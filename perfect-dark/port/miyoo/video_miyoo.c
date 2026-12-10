@@ -124,6 +124,9 @@ static volatile u64 sPipeRenderUs;
 /* PIPE line (every 600 frames): the renderer's wait for the next frame, the game thread's waits for the renderer
  * (with the rows it drew there), the renderer's frame */
 static volatile u64 sPipeDoneT, sPipeRIdle, sPipeRBusy;
+static u64 sPtStart, sPtRun, sPtEnd, sPtTools, sPtSky, sPtFirst, sPtGame;
+static u32 sPtFirstN;
+static u64 sPtPostT;
 static u64 sPipeGWait;
 static u32 sPipeLogN;
 void videoPipeSync(void);
@@ -149,11 +152,20 @@ static void renderJob(void *unused)
 	const u64 t0 = sysGetMicroseconds();
 	if (sPipeDoneT && t0 > sPipeDoneT) sPipeRIdle += t0 - sPipeDoneT;
 	gfx_start_frame();
+	const u64 t1 = sysGetMicroseconds();
 	for (s32 i = 0; i < sPipeJobN; i++) gfx_run(sPipeJob[i]);
+	const u64 t2 = sysGetMicroseconds();
+	extern uint32_t gfx_soft_tl_first(void), gfx_soft_sky_us(void);
+	const u32 first = gfx_soft_tl_first(); /* (port_time_us: the same clock, 32 bits) */
 	gfx_end_frame();
+	const u64 t3 = sysGetMicroseconds();
 	extern void pdToolsFrame(void);
 	pdToolsFrame();
 	sPipeDoneT = sysGetMicroseconds();
+	/* PIPET (the renderer's frame by parts): start, start -> first queued batch, the list's run, of it the sky pass,
+	 * the frame's end, the tools */
+	sPtStart += t1 - t0; sPtRun += t2 - t1; sPtEnd += t3 - t2; sPtTools += sPipeDoneT - t3; sPtSky += gfx_soft_sky_us();
+	if (first) { sPtFirst += (u32)(first - (u32)t1); sPtFirstN++; }
 	sPipeRenderUs = sPipeDoneT - t0;
 	sPipeRBusy += sPipeRenderUs;
 	__atomic_store_n(&sPipeDone, 1, __ATOMIC_RELEASE);
@@ -164,6 +176,7 @@ void videoPipeSync(void)
 	extern void gfx_soft_pipe_consume(volatile int *done);
 	extern void miyoo_worker_wait(void);
 	const u64 t0 = sysGetMicroseconds();
+	if (sPtPostT) { sPtGame += t0 - sPtPostT; sPtPostT = 0; }
 	gfx_soft_pipe_consume(&sPipeDone);
 	miyoo_worker_wait();
 	sPipeGWait += sysGetMicroseconds() - t0;
@@ -227,6 +240,7 @@ void videoEndFrame(void)
 		sPipeBusy = 1;
 		extern void miyoo_worker_run(void (*fn)(void *), void *arg);
 		miyoo_worker_run(renderJob, NULL);
+		sPtPostT = sysGetMicroseconds();
 		{ /* PD_PIPE_SERIAL=1 (tests): the frame drawn before the game goes on, as without PD_PIPE but on the renderer's thread */
 			static s32 serial = -1;
 			if (serial < 0) { const char *e = getenv("PD_PIPE_SERIAL"); serial = e && e[0] == '1'; }
@@ -240,6 +254,9 @@ void videoEndFrame(void)
 			sysLogPrintf(LOG_NOTE, "PIPE 600 frames | renderer: frame %.2f ms, waiting for the next %.2f ms | game thread: waits for the renderer %.2f ms, rows drawn in them %.2f ms",
 				sPipeRBusy / 600000.0, sPipeRIdle / 600000.0, sPipeGWait / 600000.0, (u32)(busy - lastBusy) / 600000.0);
 			lastBusy = busy;
+			sysLogPrintf(LOG_NOTE, "PIPET 600 frames | renderer: start %.2f ms, to the first queued batch %.2f, list run %.2f (sky pass %.2f), frame end %.2f, tools %.2f | game thread before its wait %.2f ms",
+				sPtStart / 600000.0, sPtFirstN ? sPtFirst / 1000.0 / sPtFirstN : 0.0, sPtRun / 600000.0, sPtSky / 600000.0, sPtEnd / 600000.0, sPtTools / 600000.0, sPtGame / 600000.0);
+			sPtStart = sPtRun = sPtEnd = sPtTools = sPtSky = sPtFirst = sPtGame = 0; sPtFirstN = 0;
 			sPipeRBusy = sPipeRIdle = 0; sPipeGWait = 0; sPipeLogN = 0;
 		}
 		g_PerfSleepUs += sysGetMicroseconds() - t0; /* (PERF's "pace": the game thread's wait, rows drawn in it) */
