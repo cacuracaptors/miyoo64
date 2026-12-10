@@ -219,6 +219,7 @@ void videoEndFrame(void)
 	if (pipeOn()) {
 		const u64 t0 = sysGetMicroseconds();
 		videoPipeSync(); /* the frame in flight (its rows drawn here meanwhile) */
+		{ extern void gfx_race_check(int phase); gfx_race_check(1); } /* PD_RACECHK */
 		sPipeJobN = sPipeN;
 		for (s32 i = 0; i < sPipeN; i++) sPipeJob[i] = sPipeCmds[i];
 		sPipeN = 0;
