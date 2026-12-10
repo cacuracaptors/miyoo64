@@ -25,6 +25,7 @@ extern void port_log(const char *fmt, ...);
 #define PROF_BEGIN() const u32 _pt0 = port_time_us()
 #define PROF_END(slot) PORT_PROF_ADD(slot, port_time_us() - _pt0)
 #include <math.h>
+#include <time.h>
 
 #include <PR/gbi.h>
 #include "gfx_pc.h"
@@ -4878,6 +4879,13 @@ static uint32_t sAqHelpJobs SAVESTATE_EXCLUDE;
  * the 2D phase's triangles (not its sprites) -- which kind a transparency shortcut would have to win on */
 static uint64_t sCatG[4] SAVESTATE_EXCLUDE, sLogCat[4] SAVESTATE_EXCLUDE;
 static volatile uint32_t sCatW[4] SAVESTATE_EXCLUDE;
+/* the log's triangles (PD_ASYNC paths, both threads): by raster_tri's result -- 0 rejected before setup (no area,
+ * outside the box or this thread's rows), 1 set up but no pixel, then drawn with 1-4, 5-16, 17-64, 65+ pixels; and
+ * those whose rows cross the split row (set up by both threads) */
+static uint32_t sTriG[7] SAVESTATE_EXCLUDE;
+static volatile uint32_t sTriW[7] SAVESTATE_EXCLUDE;
+static uint64_t sLogTri[7] SAVESTATE_EXCLUDE;
+static inline int tri_bucket(int px) { return px < 0 ? 0 : px == 0 ? 1 : px <= 4 ? 2 : px <= 16 ? 3 : px <= 64 ? 4 : 5; }
 static inline int aq_cat(void) { return !sPhase3D ? 3 : !sUseAlpha ? 0 : sDepthTest ? 1 : 2; }
 /* the log's 2D (a HUD layer for the 2D engine?): the sprite calls' time and count, the screen effects' calls, and how
  * many frames drew the very same 2D as the frame before (a hash of every sprite, its texture's pixels' address -- a new
@@ -4891,6 +4899,13 @@ static uint32_t s2dUs SAVESTATE_EXCLUDE, s2dCalls SAVESTATE_EXCLUDE, s2dSpr SAVE
     sFxUs SAVESTATE_EXCLUDE;
 static uint64_t sLog2dUs SAVESTATE_EXCLUDE, sLog2dCalls SAVESTATE_EXCLUDE, sLog2dSpr SAVESTATE_EXCLUDE,
     sLog2dSame SAVESTATE_EXCLUDE, sLogFxN SAVESTATE_EXCLUDE, sLogFxUs SAVESTATE_EXCLUDE, sLog2dAny SAVESTATE_EXCLUDE;
+/* this thread's processor time (us): the log's 2D time is the 2D's own work, not the wall clock (other threads run
+ * on the same core: the sound, the present) */
+static inline uint32_t thread_cpu_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (uint32_t)((uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u);
+}
 static inline uint32_t h2d(uint32_t h, const void *p, size_t n) {
     const uint8_t *b = (const uint8_t *)p;
     for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
@@ -4956,14 +4971,17 @@ static void aq_run(AqJob *j, int rowhi) {
         return;
     }
     if (j->mark) tj_mark_do(&sAqVtx[j->v0 % AQ_VTX], (size_t)j->ntris);
+    uint32_t tc[6] = { 0 };
     for (int i = 0; i < j->ntris; i++) {
         const uint32_t k = (j->v0 + (uint32_t)i * 3u) % AQ_VTX;
         const int n = raster_tri(&sAqVtx[k], &sAqVtx[k + 1], &sAqVtx[k + 2], true);
         if (n > 0) px += (uint32_t)n;
+        tc[tri_bucket(n)]++;
     }
     tlRowLo = 0; tlRowHi = 0x7fffffff; tlSplit = NULL; tlRv = &gRv; tlRx = &gRx;
     sAqWPx += px;
     sCatW[j->cat] += px;
+    for (int b = 0; b < 6; b++) sTriW[b] += tc[b];
 }
 static void aq_worker(void *unused) {
     (void)unused;
@@ -5143,6 +5161,10 @@ static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t
             const int px = raster_tri(&v[i * 3], &v[i * 3 + 1], &v[i * 3 + 2], true);
             if (px >= 0) { (*tris)++; *spanpx += (uint32_t)px; }
             if (px > 0) sCatG[aq_cat()] += (uint32_t)px;
+            sTriG[tri_bucket(px)]++;
+            {   const float a = v[i * 3].y, b = v[i * 3 + 1].y, c = v[i * 3 + 2].y; /* rows on both sides of ym */
+                const float lo = a < b ? (a < c ? a : c) : (b < c ? b : c), hi = a > b ? (a > c ? a : c) : (b > c ? b : c);
+                if (lo < (float)ym && hi > (float)ym) sTriG[6]++; }
             if ((*pollwork += (uint32_t)(px > 0 ? px : 0) + 64u) >= 8192u && poll != NULL) { *pollwork = 0; *away += poll(); }
         }
         tlRowHi = 0x7fffffff;
@@ -5189,6 +5211,7 @@ static void aq_account(void) {
     sAqLogWait += w; sAqLogIdle += id; sAqLogJobs += sAqJobs; sAqLogDrains += sAqDrains; sAqLogSync += sAqSync;
     sAqLogHelp += sAqHelpJobs; sAqHelpJobs = 0;
     for (int c = 0; c < 4; c++) { sLogCat[c] += sCatG[c] + sCatW[c]; sCatG[c] = 0; sCatW[c] = 0; }
+    for (int c = 0; c < 7; c++) { sLogTri[c] += sTriG[c] + sTriW[c]; sTriG[c] = 0; sTriW[c] = 0; }
     sAqLogFrac += sAqFrac[0]; sAqLogFull += sAqFullUs; sAqLogEps += (uint64_t)(sAqEp + 1); sAqLogFrames++;
     if (sAqLogFrames >= 600) {
         const double k = 1.0 / sAqLogFrames;
@@ -5203,7 +5226,10 @@ static void aq_account(void) {
         port_log("ASYNC px a frame: 3D opaque %.0f, 3D blended (depth test) %.0f, 3D blended (no depth test) %.0f, 2D-phase triangles %.0f\n",
                  sLogCat[0] * k, sLogCat[1] * k, sLogCat[2] * k, sLogCat[3] * k);
         memset(sLogCat, 0, sizeof(sLogCat));
-        port_log("ASYNC 2D a frame: sprite calls %.1f sprites %.1f time %.2f ms | screen effects %.1f | frames with 2D %llu, the same 2D as the frame before %llu\n",
+        port_log("ASYNC tris a frame: rejected %.0f, set up for no pixel %.0f, drawn 1-4 px %.0f, 5-16 %.0f, 17-64 %.0f, 65+ %.0f | across the split row %.0f\n",
+                 sLogTri[0] * k, sLogTri[1] * k, sLogTri[2] * k, sLogTri[3] * k, sLogTri[4] * k, sLogTri[5] * k, sLogTri[6] * k);
+        memset(sLogTri, 0, sizeof(sLogTri));
+        port_log("ASYNC 2D a frame: sprite calls %.1f sprites %.1f processor time %.2f ms | screen effects %.1f | frames with 2D %llu, the same 2D as the frame before %llu\n",
                  sLog2dCalls * k, sLog2dSpr * k, sLog2dUs * k / 1000.0, sLogFxN * k, (unsigned long long)sLog2dAny,
                  (unsigned long long)sLog2dSame);
         port_log("ASYNC 2D px a frame: solid %.0f flip %.0f boxrow-pixel %.0f plain-run %.0f boxrow %.0f boxtexel %.0f bilinear %.0f nearest %.0f\n",
@@ -6548,6 +6574,7 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num
         s2dHash = h2d(h2d(s2dHash, st, sizeof(st)), buf_vbo, num_sprites * 2 * sizeof(Vtx2D));
         s2dCalls++; s2dSpr += (uint32_t)num_sprites;
     }
+    const uint32_t c2d0 = thread_cpu_us();
 #endif
 
 #if defined(MIYOO)
@@ -6556,7 +6583,7 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num
 #endif
     sprites_draw(q, num_sprites, gfx_soft_rect_flip, gfx_soft_2d_bilin != 0);
 #if defined(MIYOO)
-    s2dUs += port_time_us() - _pt0;
+    s2dUs += thread_cpu_us() - c2d0;
 #endif
     PROF_END(PROF_R2D);
 }
