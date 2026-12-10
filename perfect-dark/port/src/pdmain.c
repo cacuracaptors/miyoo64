@@ -609,12 +609,13 @@ void mainTick(void)
 			}
 
 #ifdef PLATFORM_MIYOO
-			{ /* PD_PIPE: the frame in flight drawn before this frame's display list is built -- only the logic runs
-			   beside it. Building the list rewrites some data the last frame still reads in place (the menus' cyan
-			   beam, the title's logo: ~980 of 4435 frames differed slightly with the whole tick beside it, none
-			   with this). PD_PIPE_AT=full (tests): the whole tick beside it. */
+			{ /* PD_PIPE: the whole tick (logic and display list) runs beside the frame in flight. The data the game
+			   rewrote in place while building a list, which the frame in flight still read, are fixed at the
+			   writers (gbi.h's gSPSetLights1 copies, waits in menu.c's hudpiece scroll and chr.c's hit colours; found
+			   with PD_RACECHK=2): the image matches the serial renderer's. PD_PIPE_AT=render (tests): the frame in
+			   flight drawn before this frame's list is built (only the logic beside it). */
 				static s32 atRender = -1;
-				if (atRender < 0) { const char *e = getenv("PD_PIPE_AT"); atRender = !(e && e[0] == 'f'); }
+				if (atRender < 0) { const char *e = getenv("PD_PIPE_AT"); atRender = e && e[0] == 'r'; }
 				if (atRender) { extern void videoPipeSync(void); videoPipeSync(); }
 				{ extern void gfx_race_check(int phase), gfx_race_protect(int on); gfx_race_check(0); gfx_race_protect(1); } /* PD_RACECHK */
 			}
