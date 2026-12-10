@@ -3736,6 +3736,17 @@ static inline int pipe2d_mode(void) {
     return sPipe2d;
 }
 static inline bool sAqPipe2d(void) { return pipe2d_mode() == 1; } /* (whole jobs) */
+/* PD_PIPE_FILLQ (default 1, 0: off): the crack fill and the mid-frame depth clear go to the game thread as whole jobs
+ * (AQ_TJFILL, AQ_CLEARZ) instead of a drain and the renderer drawing them alone (~1 ms a frame of the renderer's,
+ * with the game thread idle, and the drain's wait before them); the batches after them go whole to the game thread
+ * too (sAqWhole) -- the renderer runs the display list meanwhile -- until it has caught up (the queue empty: no
+ * whole job left), then the split by rows again (aq_whole_now) */
+static int sFillQ SAVESTATE_EXCLUDE = -1;
+static inline bool pipe_fillq(void) {
+    if (!sPipe) return false;
+    if (sFillQ < 0) { const char *e = getenv("PD_PIPE_FILLQ"); sFillQ = !(e && e[0] == '0'); }
+    return sFillQ > 0;
+}
 /* PD_PIPE's default (PD_PIPE2D unset): a 2D call split by rows as the triangles are -- the renderer draws its rows
  * above the stretch's split row now (the scissor's bottom there), the game thread the rows below from the queue (the
  * job's scissor top there): the same pixels, each row's calls in order, no whole jobs. */
@@ -5294,10 +5305,14 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
 }
 /* Draw v[0..ntris) through the queue: the worker the rows from aq_row down, this thread the rows above. False: not
  * queued (the caller draws it as before). */
+static inline bool aq_whole_now(void) {
+    if (sAqWhole && pipe_fillq() && __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) == sAqHead) sAqWhole = false; /* (caught up) */
+    return sAqWhole;
+}
 static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t *away, uint32_t (*poll)(void),
                     uint64_t *tris, uint64_t *spanpx) {
     aq_epoch_begin();
-    if (sAqWhole) return aq_push(AQ_TRIS, v, ntris, 0); /* (every row the worker's: see sAqWhole) */
+    if (aq_whole_now()) return aq_push(AQ_TRIS, v, ntris, 0); /* (every row the worker's: see sAqWhole) */
     if (sAqBal > 0) { /* PD_ASYNC_BAL: the worker's; the game thread shares a long queue */
         if (!aq_push(AQ_TRIS, v, ntris, 0)) return false;
         if (sAqHead - __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) >= (uint32_t)sAqBalN) { aq_help(); sAqBalHelps++; }
@@ -6099,7 +6114,7 @@ static void gfx_soft_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t 
     if (cover) sDefOp = DEF_OP_COVER;
 #if defined(MIYOO)
     bool tj_later = false; /* PD_ASYNC: every row the worker's (sAqWhole) -- its marks there, in order */
-    if (sAqWhole && sAqRunning) tj_later = tj_mark_ok();
+    if (sAqRunning && aq_whole_now()) tj_later = tj_mark_ok();
     else
 #endif
     tj_mark_batch(v, num_tris); /* GE_TJFILL */
@@ -6749,7 +6764,7 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num
 #endif
 
 #if defined(MIYOO)
-    if (queued && pipe2d_mode() == 2) { /* (PD_PIPE: split by rows) */
+    if (queued && pipe2d_mode() == 2 && !aq_whole_now()) { /* (PD_PIPE: split by rows; whole jobs queued: whole too) */
         target_ready();
         aq_epoch_begin();
         const int ym = aq_row();
@@ -7281,7 +7296,7 @@ static void aq_clearz(void) {
 }
 /* the crack fill (and the clear) to the worker, after the rows queued: the queue running on the one target, no
  * deferred background or sky pass */
-static bool aq_fill_ok(void) { return sAqRunning && (gfx_soft_overlap_on() || sAqPipe2d()) && sUnified && !sDefN && !sSkyPass; } /* (with PD_OVERLAP, or PD_PIPE) */
+static bool aq_fill_ok(void) { return sAqRunning && (gfx_soft_overlap_on() || sAqPipe2d() || pipe_fillq()) && sUnified && !sDefN && !sSkyPass; } /* (with PD_OVERLAP, or PD_PIPE) */
 #endif
 void gfx_soft_clear_depth_mid(void) {
     if (!gfx_soft_depth_written) return;
