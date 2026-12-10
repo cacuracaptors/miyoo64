@@ -3724,11 +3724,12 @@ static volatile int sPipeOnline SAVESTATE_EXCLUDE, sPipeGo SAVESTATE_EXCLUDE, sP
 void gfx_soft_pipe_set(int on) { sPipe = on != 0; }
 /* PD_PIPE: the 2D calls and the frame's fills to the queue too (whole jobs: AQ_SPRITES, AQ_TJFILL, AQ_CLEARZ, as with
  * PD_OVERLAP), drawn by the game thread while the renderer goes on (the renderer's HUD and fills were ~1.5 ms a frame
- * with the game thread waiting). PD_PIPE2D=0: drawn by the renderer as before. */
+ * with the game thread waiting). OFF (PD_PIPE2D=1 on): 44.7 -> 41.6 fps -- after the first 2D job every batch goes whole
+ * to the game thread (sAqWhole), as PD_OVERLAP found. */
 static int sPipe2d SAVESTATE_EXCLUDE = -1;
 static inline bool sAqPipe2d(void) {
     if (!sPipe) return false;
-    if (sPipe2d < 0) { const char *e = getenv("PD_PIPE2D"); sPipe2d = !(e && e[0] == '0'); }
+    if (sPipe2d < 0) { const char *e = getenv("PD_PIPE2D"); sPipe2d = e && e[0] == '1'; }
     return sPipe2d > 0;
 }
 static inline bool split_ok(void) { return miyoo_worker_ready() && !sPipe; }
