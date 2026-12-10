@@ -4907,6 +4907,7 @@ typedef struct {
     bool whole;                /* every row the worker's (a sprite call, the crack fill, a depth clear, and what follows) */
     bool mark;                 /* AQ_TRIS whole: tj_mark_batch's marks drawn here, in order (GE_TJFILL) */
     bool flip, bil2d;          /* AQ_SPRITES: gfx_soft_rect_flip and gfx_soft_2d_bilin at the call (gfx_pc sets both a call) */
+    volatile int bar;          /* PD_BANDS, AQ_TJFILL / AQ_CLEARZ: 0 waiting for every band, 1 being done, 2 done */
 } AqJob;
 enum { AQ_TRIS, AQ_SPRITES, AQ_TJFILL, AQ_CLEARZ };
 /* (below the queue) */
@@ -5121,14 +5122,17 @@ static void aq_run(AqJob *j, int rowhi, uint32_t t) {
  * row a stretch. Every batch goes to the queue whole; the target is cut into PD_BANDS bands of rows, each with its own
  * place in the queue (sBandDone: its next batch). A thread takes a free band (sBandBusy) and draws that band's rows of
  * its batches in order up to the queue's head, then lets it go -- the game thread whenever it waits, the renderer
- * whenever a band has PD_BAND_P (default 3) or more batches waiting and at every drain. So whichever core is free draws,
+ * whenever a band has PD_BAND_P (default 32: 3 -> 48.9, 8 -> 49.3, 16 -> 49.5, 32 -> 49.7 fps) or more batches waiting and at every drain. So whichever core is free draws,
  * and a drain is shared to its end. The split row's balance left ~2 ms a frame of waiting on each side at different
  * moments (measured: the renderer ~21 ms a frame in the mission, the game thread idle ~6 ms of it).
  * Same pixels: a row belongs to one band, a band's batches are drawn in queue order by one thread at a time, with each
  * batch's own copied state; the triangles cut to the band's rows (tlRowLo/Hi) as a split share is; a 2D call by its
- * scissor. The queue's tail (the ring's reuse) is the slowest band's place. */
+ * scissor. The queue's tail (the ring's reuse) is the slowest band's place. The crack fill and the mid-frame depth
+ * clear are barriers in the queue (band_barrier: done once every band has reached them, by whichever thread sees it),
+ * so the renderer goes on with the display list instead of a drain; GE_TJFILL's marks are each band's (tj_mark_do on
+ * its rows, in queue order). Measured (mission, 1500 MHz): 47.1 -> 49.7 fps, worst window 35.9 -> 39.2. */
 #define BAND_MAX 16
-static int sBandN SAVESTATE_EXCLUDE = -1, sBandP SAVESTATE_EXCLUDE = 3, sBandH SAVESTATE_EXCLUDE = 30;
+static int sBandN SAVESTATE_EXCLUDE = -1, sBandP SAVESTATE_EXCLUDE = 32, sBandH SAVESTATE_EXCLUDE = 30;
 static volatile uint32_t sBandDone[BAND_MAX] SAVESTATE_EXCLUDE;
 static volatile int sBandBusy[BAND_MAX] SAVESTATE_EXCLUDE;
 static int pipe_fillq_on(void);
@@ -5168,6 +5172,7 @@ static void band_job(AqJob *j, int b) {
     if (j->type == AQ_TRIS) {
         SplitJob sj = j->sj; /* (its counts this thread's) */
         tlRv = &j->rv; tlRx = &j->rx; tlSplit = &sj; tlRowLo = y0 > j->ylo ? y0 : j->ylo; tlRowHi = y1;
+        if (j->mark) tj_mark_do(&sAqVtx[j->v0 % AQ_VTX], (size_t)j->ntris); /* (GE_TJFILL's marks: the band's rows, in order) */
         uint32_t px = 0;
         if (tlRowLo < tlRowHi)
             for (int i = 0; i < j->ntris; i++) {
@@ -5198,6 +5203,24 @@ static void band_job(AqJob *j, int b) {
         }
     }
 }
+/* the barrier at t (the crack fill, the mid-frame depth clear: every row): done here when every band has reached it,
+ * by whichever thread sees that first; the ones right after it too */
+static void band_barrier(uint32_t t) {
+    const int n = sBandN;
+    for (int b = 0; b < n; b++) if (__atomic_load_n(&sBandDone[b], __ATOMIC_ACQUIRE) != t) return;
+    const uint32_t end = __atomic_load_n(&sAqHead, __ATOMIC_ACQUIRE);
+    for (; (int32_t)(end - t) > 0; t++) {
+        AqJob *const j = &sAq[t % AQ_N];
+        if (j->type != AQ_TJFILL && j->type != AQ_CLEARZ) break;
+        int z = 0;
+        if (!__atomic_compare_exchange_n(&j->bar, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (z == 1) return; /* (the other thread's) */
+            continue;           /* (done) */
+        }
+        aq_run(j, 0x7fffffff, t);
+        __atomic_store_n(&j->bar, 2, __ATOMIC_RELEASE);
+    }
+}
 /* take a free band with work (the one furthest behind, at least minp batches waiting) and draw it up to the head */
 static bool band_any(int minp) {
     const int n = sBandN;
@@ -5213,12 +5236,17 @@ static bool band_any(int minp) {
     int z = 0;
     if (!__atomic_compare_exchange_n(&sBandBusy[best], &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true; /* (taken meanwhile: look again) */
     const int nbc = tlNoBoxCache; tlNoBoxCache = 1; /* (the 2D box row cache is one thread's) */
-    for (uint32_t t = __atomic_load_n(&sBandDone[best], __ATOMIC_ACQUIRE); (int32_t)(end - t) > 0; t++) {
-        band_job(&sAq[t % AQ_N], best);
+    uint32_t t = __atomic_load_n(&sBandDone[best], __ATOMIC_ACQUIRE);
+    for (; (int32_t)(end - t) > 0; t++) {
+        AqJob *const j = &sAq[t % AQ_N];
+        if (j->type == AQ_TJFILL || j->type == AQ_CLEARZ) { /* a barrier: every band up to it first, then done once */
+            if (__atomic_load_n(&j->bar, __ATOMIC_ACQUIRE) != 2) break;
+        } else band_job(j, best);
         __atomic_store_n(&sBandDone[best], t + 1, __ATOMIC_RELEASE);
     }
     tlNoBoxCache = nbc;
     __atomic_store_n(&sBandBusy[best], 0, __ATOMIC_RELEASE);
+    if ((int32_t)(end - t) > 0) band_barrier(t); /* (stopped at one) */
     band_pub_tail();
     return true;
 }
@@ -5411,10 +5439,12 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
     j->sj.ylo = ylo;
     j->ylo = ylo; j->h = sH; j->cat = aq_cat(); j->ntris = (int)ntris; j->v0 = v0; j->vend = vend;
     j->type = type;
-    j->whole = (type != AQ_TRIS && !sAqPushSplit) || sAqWhole;
+    const bool bands = band_on() != 0; /* (PD_BANDS: no whole jobs; the fills are barriers) */
+    j->whole = !bands && ((type != AQ_TRIS && !sAqPushSplit) || sAqWhole);
+    j->bar = 0;
     j->mark = type == AQ_TRIS && sAqMarkNext; sAqMarkNext = false;
     { extern bool gfx_soft_rect_flip; extern bool gfx_soft_2d_bilin; j->flip = gfx_soft_rect_flip; j->bil2d = gfx_soft_2d_bilin != 0; }
-    if (type != AQ_TRIS && !sAqPushSplit) sAqWhole = true;
+    if (type != AQ_TRIS && !sAqPushSplit && !bands) sAqWhole = true;
     if (bytes) memcpy(&sAqVtx[v0 % AQ_VTX], v, bytes);
     j->ep = sAqEp < 0 ? 0 : sAqEp;
     sAqVHead = vend;
@@ -6121,9 +6151,11 @@ static void __attribute__((noinline)) tj_mark_do(const SoftVtx *v, size_t num_tr
         const float sbc = c->y > b->y ? (c->x - b->x) / (c->y - b->y) : 0.0f;
         int y = a->y > 0.5f ? (int)(a->y - 0.5f) : 0;
         if ((float)y + 0.5f < a->y) y++;
-        for (; y < sH; y++) {
+        const int yend = sH < tlRowHi ? sH : tlRowHi; /* (PD_BANDS: this thread's rows) */
+        for (; y < yend; y++) {
             const float yc = (float)y + 0.5f;
             if (yc > c->y) break;
+            if (y < tlRowLo) continue;
             const float xl = a->x + (yc - a->y) * sac;
             const float xs = yc < b->y ? a->x + (yc - a->y) * sab : b->x + (yc - b->y) * sbc;
             const float lo = (xl < xs ? xl : xs) - 0.5f, hi = (xl < xs ? xs : xl) - 0.5f;
@@ -6248,7 +6280,7 @@ static void gfx_soft_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t 
     if (cover) sDefOp = DEF_OP_COVER;
 #if defined(MIYOO)
     bool tj_later = false; /* PD_ASYNC: every row the worker's (sAqWhole) -- its marks there, in order */
-    if (sAqRunning && aq_whole_now()) tj_later = tj_mark_ok();
+    if (sAqRunning && (aq_whole_now() || band_on())) tj_later = tj_mark_ok(); /* (PD_BANDS: the bands mark their rows) */
     else
 #endif
     tj_mark_batch(v, num_tris); /* GE_TJFILL */
@@ -7438,7 +7470,7 @@ static void aq_clearz(void) {
 }
 /* the crack fill (and the clear) to the worker, after the rows queued: the queue running on the one target, no
  * deferred background or sky pass */
-static bool aq_fill_ok(void) { return sAqRunning && (gfx_soft_overlap_on() || sAqPipe2d() || pipe_fillq()) && sUnified && !sDefN && !sSkyPass; } /* (with PD_OVERLAP, or PD_PIPE) */
+static bool aq_fill_ok(void) { return sAqRunning && (gfx_soft_overlap_on() || sAqPipe2d() || pipe_fillq() || band_on()) && sUnified && !sDefN && !sSkyPass; } /* (with PD_OVERLAP, or PD_PIPE) */
 #endif
 void gfx_soft_clear_depth_mid(void) {
     if (!gfx_soft_depth_written) return;
