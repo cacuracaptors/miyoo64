@@ -151,8 +151,11 @@ static void renderJob(void *unused)
 	(void)unused;
 	const u64 t0 = sysGetMicroseconds();
 	if (sPipeDoneT && t0 > sPipeDoneT) sPipeRIdle += t0 - sPipeDoneT;
+	{ extern volatile int pd_prof_phase; pd_prof_phase = 0; }
 	gfx_start_frame();
 	const u64 t1 = sysGetMicroseconds();
+	extern uint32_t port_time_us(void);
+	const u32 t1p = port_time_us();
 	for (s32 i = 0; i < sPipeJobN; i++) gfx_run(sPipeJob[i]);
 	const u64 t2 = sysGetMicroseconds();
 	extern uint32_t gfx_soft_tl_first(void), gfx_soft_sky_us(void);
@@ -165,7 +168,7 @@ static void renderJob(void *unused)
 	/* PIPET (the renderer's frame by parts): start, start -> first queued batch, the list's run, of it the sky pass,
 	 * the frame's end, the tools */
 	sPtStart += t1 - t0; sPtRun += t2 - t1; sPtEnd += t3 - t2; sPtTools += sPipeDoneT - t3; sPtSky += gfx_soft_sky_us();
-	if (first && (s32)(first - (u32)t1) >= 0) { sPtFirst += (u32)(first - (u32)t1); sPtFirstN++; }
+	if (first && (s32)(first - t1p) >= 0) { sPtFirst += first - t1p; sPtFirstN++; }
 	{ extern uint32_t sPtDefUs, sPtTjUs, sPtClrUs, sPtEndUs;
 	  sPtDef += sPtDefUs; sPtTj += sPtTjUs; sPtClr += sPtClrUs; sPtEndS += sPtEndUs; sPtDefUs = sPtTjUs = sPtClrUs = sPtEndUs = 0; }
 	sPipeRenderUs = sPipeDoneT - t0;

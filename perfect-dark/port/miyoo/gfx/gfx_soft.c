@@ -5053,6 +5053,7 @@ static void tl_frame(uint32_t tstop0, uint32_t tstop1) {
 static void aq_epoch_begin(void) {
     if (sAqInEpoch) return;
     sAqInEpoch = true;
+    { extern volatile int pd_prof_phase; pd_prof_phase = 1; }
     if (sAqEp < AQ_EP - 1) sAqEp++;
     sAqEpochT = port_time_us();
     __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL);
@@ -5188,7 +5189,7 @@ static void aq_help(void) {
 }
 /* the game thread: until the worker has drawn every queued batch */
 static void aq_drain_at(int line) {
-    if (sAqInEpoch) { sAqInEpoch = false; __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL); }
+    if (sAqInEpoch) { sAqInEpoch = false; __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL); { extern volatile int pd_prof_phase; pd_prof_phase = 2; } }
     if (!sAqRunning || __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) == sAqHead) { sAqWhole = false; return; }
     const uint32_t t0 = port_time_us();
     unsigned n = 0;
@@ -5350,7 +5351,7 @@ static void aq_frame_end(bool ov) {
     aq_account();
 }
 static void aq_account(void) {
-    if (sAqInEpoch) { sAqInEpoch = false; __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL); }
+    if (sAqInEpoch) { sAqInEpoch = false; __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL); { extern volatile int pd_prof_phase; pd_prof_phase = 2; } }
     uint32_t w = 0, id = 0;
     for (int k = 0; k <= sAqEp; k++) {
         w += sAqWaitEp[k]; id += sAqIdleEp[k];

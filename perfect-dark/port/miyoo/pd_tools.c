@@ -107,6 +107,11 @@ static int sProfOn = -1;
 static long sProfFrames, sProfFrom, sProfTo;
 static volatile int sCounting = 1;
 static int sCore = -1;
+/* PD_PROF_PHASE=<n> (with PD_PIPE): only the samples taken while the renderer is in that part of its frame --
+ * 0: from the frame's start to its first queued batch, 1: inside a stretch of queueing, 2: between stretches
+ * (after a drain: what only the renderer does) */
+volatile int pd_prof_phase;
+static int sPhase = -1;
 
 static void prof_add(ProfSlot *hist, uint32_t pc)
 {
@@ -126,6 +131,7 @@ static void prof_handler(int sig, siginfo_t *info, void *ctx)
 	(void)sig; (void)info;
 	if (!sCounting) return;
 	if (sCore >= 0 && sched_getcpu() != sCore) return;
+	if (sPhase >= 0 && pd_prof_phase != sPhase) return;
 #if defined(__arm__)
 	pc = (uint32_t)uc->uc_mcontext.arm_pc;
 	lr = (uint32_t)uc->uc_mcontext.arm_lr;
@@ -186,6 +192,7 @@ static void prof_init(void)
 	sProfOn = e && e[0] && e[0] != '0';
 	if (!sProfOn) return;
 	if ((e = getenv("PD_PROF_CORE")) != NULL) sCore = atoi(e);
+	if ((e = getenv("PD_PROF_PHASE")) != NULL) sPhase = atoi(e);
 	if ((e = getenv("PD_PROF_FROM")) != NULL) { sProfFrom = atol(e); sCounting = sProfFrom <= 0; }
 	if ((e = getenv("PD_PROF_TO")) != NULL) sProfTo = atol(e);
 	struct sigaction sa;
