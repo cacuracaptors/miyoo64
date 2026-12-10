@@ -121,6 +121,11 @@ static s32 sPipeBusy;
 static Gfx *sPipeCmds[PIPE_LISTS], *sPipeJob[PIPE_LISTS];
 static s32 sPipeN, sPipeJobN;
 static volatile u64 sPipeRenderUs;
+/* PIPE line (every 600 frames): the renderer's wait for the next frame, the game thread's waits for the renderer
+ * (with the rows it drew there), the renderer's frame */
+static volatile u64 sPipeDoneT, sPipeRIdle, sPipeRBusy;
+static u64 sPipeGWait;
+static u32 sPipeLogN;
 void videoPipeSync(void);
 static s32 pipeOn(void)
 {
@@ -142,12 +147,15 @@ static void renderJob(void *unused)
 {
 	(void)unused;
 	const u64 t0 = sysGetMicroseconds();
+	if (sPipeDoneT && t0 > sPipeDoneT) sPipeRIdle += t0 - sPipeDoneT;
 	gfx_start_frame();
 	for (s32 i = 0; i < sPipeJobN; i++) gfx_run(sPipeJob[i]);
 	gfx_end_frame();
 	extern void pdToolsFrame(void);
 	pdToolsFrame();
-	sPipeRenderUs = sysGetMicroseconds() - t0;
+	sPipeDoneT = sysGetMicroseconds();
+	sPipeRenderUs = sPipeDoneT - t0;
+	sPipeRBusy += sPipeRenderUs;
 	__atomic_store_n(&sPipeDone, 1, __ATOMIC_RELEASE);
 }
 void videoPipeSync(void)
@@ -155,8 +163,10 @@ void videoPipeSync(void)
 	if (!sPipeBusy) return;
 	extern void gfx_soft_pipe_consume(volatile int *done);
 	extern void miyoo_worker_wait(void);
+	const u64 t0 = sysGetMicroseconds();
 	gfx_soft_pipe_consume(&sPipeDone);
 	miyoo_worker_wait();
+	sPipeGWait += sysGetMicroseconds() - t0;
 	sPipeBusy = 0;
 }
 
@@ -222,6 +232,15 @@ void videoEndFrame(void)
 			if (serial) videoPipeSync();
 		}
 		frameRenderUs = sPipeRenderUs; /* (PERF: the last frame the renderer finished) */
+		if (++sPipeLogN >= 600) {
+			extern uint32_t gfx_soft_tl_busy(void);
+			static u32 lastBusy;
+			const u32 busy = gfx_soft_tl_busy();
+			sysLogPrintf(LOG_NOTE, "PIPE 600 frames | renderer: frame %.2f ms, waiting for the next %.2f ms | game thread: waits for the renderer %.2f ms, rows drawn in them %.2f ms",
+				sPipeRBusy / 600000.0, sPipeRIdle / 600000.0, sPipeGWait / 600000.0, (u32)(busy - lastBusy) / 600000.0);
+			lastBusy = busy;
+			sPipeRBusy = sPipeRIdle = 0; sPipeGWait = 0; sPipeLogN = 0;
+		}
 		g_PerfSleepUs += sysGetMicroseconds() - t0; /* (PERF's "pace": the game thread's wait, rows drawn in it) */
 	} else {
 		const u64 t0 = sysGetMicroseconds();

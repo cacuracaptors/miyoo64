@@ -4997,6 +4997,7 @@ static volatile uint32_t sTlBusy SAVESTATE_EXCLUDE;
 static uint32_t sTlFirst SAVESTATE_EXCLUDE, sTlLast SAVESTATE_EXCLUDE, sTlPrevStop SAVESTATE_EXCLUDE, sTlPrevBusy SAVESTATE_EXCLUDE;
 static uint64_t sTlGap SAVESTATE_EXCLUDE, sTlRend SAVESTATE_EXCLUDE, sTlWBusy SAVESTATE_EXCLUDE, sTlTail SAVESTATE_EXCLUDE, sTlStopW SAVESTATE_EXCLUDE;
 static uint32_t sTlN SAVESTATE_EXCLUDE, sTlGapMax SAVESTATE_EXCLUDE, sTlGapH[6] SAVESTATE_EXCLUDE;
+uint32_t gfx_soft_tl_busy(void) { return sTlBusy; }
 static inline void tl_push(void) { const uint32_t now = port_time_us(); if (!sTlFirst) sTlFirst = now; sTlLast = now; }
 static void tl_frame(uint32_t tstop0, uint32_t tstop1) {
     if (sTlFirst) {

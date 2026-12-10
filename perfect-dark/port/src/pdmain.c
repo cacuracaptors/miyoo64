@@ -609,10 +609,12 @@ void mainTick(void)
 			}
 
 #ifdef PLATFORM_MIYOO
-			{ /* PD_PIPE_AT=render (tests): the frame in flight drawn before this frame's display list is built (the
-			   logic alone runs beside it) */
+			{ /* PD_PIPE: the frame in flight drawn before this frame's display list is built -- only the logic runs
+			   beside it. Building the list rewrites some data the last frame still reads in place (the menus' cyan
+			   beam, the title's logo: ~980 of 4435 frames differed slightly with the whole tick beside it, none
+			   with this). PD_PIPE_AT=full (tests): the whole tick beside it. */
 				static s32 atRender = -1;
-				if (atRender < 0) { const char *e = getenv("PD_PIPE_AT"); atRender = e && e[0] == 'r'; }
+				if (atRender < 0) { const char *e = getenv("PD_PIPE_AT"); atRender = !(e && e[0] == 'f'); }
 				if (atRender) { extern void videoPipeSync(void); videoPipeSync(); }
 			}
 #endif
