@@ -5012,15 +5012,18 @@ static bool aq_on(void) {
  * display-list work before any triangle: the worker sleeps), the render stretch first batch -> stop, the worker's busy
  * share of it, and the tail from the last batch to the stop. */
 static volatile uint32_t sTlBusy SAVESTATE_EXCLUDE;
+static uint32_t sTlFirstAbs SAVESTATE_EXCLUDE; /* (PIPET: kept past the frame's end) */
 static uint32_t sTlFirst SAVESTATE_EXCLUDE, sTlLast SAVESTATE_EXCLUDE, sTlPrevStop SAVESTATE_EXCLUDE, sTlPrevBusy SAVESTATE_EXCLUDE;
 static uint64_t sTlGap SAVESTATE_EXCLUDE, sTlRend SAVESTATE_EXCLUDE, sTlWBusy SAVESTATE_EXCLUDE, sTlTail SAVESTATE_EXCLUDE, sTlStopW SAVESTATE_EXCLUDE;
 static uint32_t sTlN SAVESTATE_EXCLUDE, sTlGapMax SAVESTATE_EXCLUDE, sTlGapH[6] SAVESTATE_EXCLUDE;
 uint32_t gfx_soft_tl_busy(void) { return sTlBusy; }
 /* PD_PIPE's PIPET line (video_miyoo.c): this frame's first queued batch (0: none yet) and its sky pass time so far */
 static uint32_t sSkyT0 SAVESTATE_EXCLUDE, sSkyUs SAVESTATE_EXCLUDE;
-uint32_t gfx_soft_tl_first(void) { return sTlFirst; }
+uint32_t gfx_soft_tl_first(void) { return sTlFirstAbs; }
 uint32_t gfx_soft_sky_us(void) { const uint32_t u = sSkyUs; sSkyUs = 0; return u; }
-static inline void tl_push(void) { const uint32_t now = port_time_us(); if (!sTlFirst) sTlFirst = now; sTlLast = now; }
+/* PIPET: the renderer's serial parts this frame (us): deferred backgrounds, crack fill, frame-start clears, frame end */
+uint32_t sPtDefUs SAVESTATE_EXCLUDE, sPtTjUs SAVESTATE_EXCLUDE, sPtClrUs SAVESTATE_EXCLUDE, sPtEndUs SAVESTATE_EXCLUDE;
+static inline void tl_push(void) { const uint32_t now = port_time_us(); if (!sTlFirst) sTlFirst = sTlFirstAbs = now; sTlLast = now; }
 static void tl_frame(uint32_t tstop0, uint32_t tstop1) {
     if (sTlFirst) {
         if (sTlPrevStop) {
@@ -5665,7 +5668,9 @@ static uint8_t *sTjSeen SAVESTATE_EXCLUDE;   /* per pixel: visited by a flood th
 static int32_t *sTjList SAVESTATE_EXCLUDE;   /* the flood's pixels, then every visited one (to clear sTjSeen) */
 static uint32_t *sTjCol SAVESTATE_EXCLUDE; static uint16_t *sTjZ SAVESTATE_EXCLUDE;
 static int sTjCap SAVESTATE_EXCLUDE;
-static void __attribute__((noinline)) tj_fill(void) {
+static void tj_fill_impl(void);
+static void __attribute__((noinline)) tj_fill(void) { const uint32_t t = port_time_us(); tj_fill_impl(); sPtTjUs += port_time_us() - t; }
+static void tj_fill_impl(void) {
     if (sTjFill <= 0 || !sTjMask || sTjMaskW != sW || sTjMaskH != sH || !sFB || !sZB) return;
     if (gfx_soft_depth_written && sW <= TJ_BITW * 64) {
         const int w = sW, h = sH;
@@ -5873,7 +5878,9 @@ static void def_raster(int k, int ry0, int ry1) {
     }
 }
 /* Draw what is still pending in rows [y0, y1), batch by batch, in runs of rows. */
-static void def_resolve_rows(int y0, int y1) {
+static void def_resolve_rows_impl(int y0, int y1);
+static void def_resolve_rows(int y0, int y1) { const uint32_t t = port_time_us(); def_resolve_rows_impl(y0, y1); sPtDefUs += port_time_us() - t; }
+static void def_resolve_rows_impl(int y0, int y1) {
     if (y0 < 0) y0 = 0;
     if (y1 > sH) y1 = sH;
     for (int k = 0; k < sDefN; k++) {
@@ -7043,7 +7050,9 @@ void gfx_soft_set_pause_background_active(bool on) {
     if (!on) sPauseValid = false;
 }
 
-static void gfx_soft_start_frame(void) {
+static void gfx_soft_start_frame_impl(void);
+static void gfx_soft_start_frame(void) { const uint32_t t = port_time_us(); gfx_soft_start_frame_impl(); sPtClrUs += port_time_us() - t; }
+static void gfx_soft_start_frame_impl(void) {
     aq_stop();
 #if defined(MIYOO)
     if (sAqDeferred) { sAqDeferred = false; aq_account(); } /* PD_OVERLAP: the last frame's, now its rows are in */
@@ -7318,7 +7327,9 @@ static void fill_edge_strip(void) {
         }
     }
 }
-static void gfx_soft_end_frame(void) {
+static void gfx_soft_end_frame_impl(void);
+static void gfx_soft_end_frame(void) { const uint32_t t = port_time_us(); gfx_soft_end_frame_impl(); sPtEndUs += port_time_us() - t; }
+static void gfx_soft_end_frame_impl(void) {
 #if defined(MIYOO)
     /* PD_OVERLAP: nothing below reads the target when the frame ends on the one target, in the 2D phase, with no
      * deferred background or sky pass left (fill_edge_strip drains for its own reads) */

@@ -126,7 +126,7 @@ static volatile u64 sPipeRenderUs;
 static volatile u64 sPipeDoneT, sPipeRIdle, sPipeRBusy;
 static u64 sPtStart, sPtRun, sPtEnd, sPtTools, sPtSky, sPtFirst, sPtGame;
 static u32 sPtFirstN;
-static u64 sPtPostT;
+static u64 sPtPostT, sPtDef, sPtTj, sPtClr, sPtEndS;
 static u64 sPipeGWait;
 static u32 sPipeLogN;
 void videoPipeSync(void);
@@ -165,7 +165,9 @@ static void renderJob(void *unused)
 	/* PIPET (the renderer's frame by parts): start, start -> first queued batch, the list's run, of it the sky pass,
 	 * the frame's end, the tools */
 	sPtStart += t1 - t0; sPtRun += t2 - t1; sPtEnd += t3 - t2; sPtTools += sPipeDoneT - t3; sPtSky += gfx_soft_sky_us();
-	if (first) { sPtFirst += (u32)(first - (u32)t1); sPtFirstN++; }
+	if (first && (s32)(first - (u32)t1) >= 0) { sPtFirst += (u32)(first - (u32)t1); sPtFirstN++; }
+	{ extern uint32_t sPtDefUs, sPtTjUs, sPtClrUs, sPtEndUs;
+	  sPtDef += sPtDefUs; sPtTj += sPtTjUs; sPtClr += sPtClrUs; sPtEndS += sPtEndUs; sPtDefUs = sPtTjUs = sPtClrUs = sPtEndUs = 0; }
 	sPipeRenderUs = sPipeDoneT - t0;
 	sPipeRBusy += sPipeRenderUs;
 	__atomic_store_n(&sPipeDone, 1, __ATOMIC_RELEASE);
@@ -254,9 +256,9 @@ void videoEndFrame(void)
 			sysLogPrintf(LOG_NOTE, "PIPE 600 frames | renderer: frame %.2f ms, waiting for the next %.2f ms | game thread: waits for the renderer %.2f ms, rows drawn in them %.2f ms",
 				sPipeRBusy / 600000.0, sPipeRIdle / 600000.0, sPipeGWait / 600000.0, (u32)(busy - lastBusy) / 600000.0);
 			lastBusy = busy;
-			sysLogPrintf(LOG_NOTE, "PIPET 600 frames | renderer: start %.2f ms, to the first queued batch %.2f, list run %.2f (sky pass %.2f), frame end %.2f, tools %.2f | game thread before its wait %.2f ms",
-				sPtStart / 600000.0, sPtFirstN ? sPtFirst / 1000.0 / sPtFirstN : 0.0, sPtRun / 600000.0, sPtSky / 600000.0, sPtEnd / 600000.0, sPtTools / 600000.0, sPtGame / 600000.0);
-			sPtStart = sPtRun = sPtEnd = sPtTools = sPtSky = sPtFirst = sPtGame = 0; sPtFirstN = 0;
+			sysLogPrintf(LOG_NOTE, "PIPET 600 frames | renderer: start %.2f ms, to the first queued batch %.2f, list run %.2f (sky pass %.2f), frame end %.2f, tools %.2f | game thread before its wait %.2f ms | in them: start_frame %.2f, deferred backgrounds %.2f, crack fill %.2f, end_frame %.2f",
+				sPtStart / 600000.0, sPtFirstN ? sPtFirst / 1000.0 / sPtFirstN : 0.0, sPtRun / 600000.0, sPtSky / 600000.0, sPtEnd / 600000.0, sPtTools / 600000.0, sPtGame / 600000.0, sPtClr / 600000.0, sPtDef / 600000.0, sPtTj / 600000.0, sPtEndS / 600000.0);
+			sPtStart = sPtRun = sPtEnd = sPtTools = sPtSky = sPtFirst = sPtGame = 0; sPtDef = sPtTj = sPtClr = sPtEndS = 0; sPtFirstN = 0;
 			sPipeRBusy = sPipeRIdle = 0; sPipeGWait = 0; sPipeLogN = 0;
 		}
 		g_PerfSleepUs += sysGetMicroseconds() - t0; /* (PERF's "pace": the game thread's wait, rows drawn in it) */
