@@ -3736,15 +3736,16 @@ static inline int pipe2d_mode(void) {
     return sPipe2d;
 }
 static inline bool sAqPipe2d(void) { return pipe2d_mode() == 1; } /* (whole jobs) */
-/* PD_PIPE_FILLQ (default 1, 0: off): the crack fill and the mid-frame depth clear go to the game thread as whole jobs
+/* PD_PIPE_FILLQ=1 (tests; default off): the crack fill and the mid-frame depth clear go to the game thread as whole jobs
  * (AQ_TJFILL, AQ_CLEARZ) instead of a drain and the renderer drawing them alone (~1 ms a frame of the renderer's,
  * with the game thread idle, and the drain's wait before them); the batches after them go whole to the game thread
  * too (sAqWhole) -- the renderer runs the display list meanwhile -- until it has caught up (the queue empty: no
- * whole job left), then the split by rows again (aq_whole_now) */
+ * whole job left), then the split by rows again (aq_whole_now). Measured: image identical but 47.1 -> 42.1 fps in the
+ * mission -- the stretches merge (1.3 a frame), the split row runs to 95% and the frame's end waits ~4.4 ms. OFF. */
 static int sFillQ SAVESTATE_EXCLUDE = -1;
 static inline bool pipe_fillq(void) {
     if (!sPipe) return false;
-    if (sFillQ < 0) { const char *e = getenv("PD_PIPE_FILLQ"); sFillQ = !(e && e[0] == '0'); }
+    if (sFillQ < 0) { const char *e = getenv("PD_PIPE_FILLQ"); sFillQ = e && e[0] == '1'; }
     return sFillQ > 0;
 }
 /* PD_PIPE's default (PD_PIPE2D unset): a 2D call split by rows as the triangles are -- the renderer draws its rows
