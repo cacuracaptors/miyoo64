@@ -3713,6 +3713,16 @@ static void split_job(void *arg) {
 static volatile int sPollState SAVESTATE_EXCLUDE = 3;
 static SplitJob *volatile sPollJob SAVESTATE_EXCLUDE;
 static inline void split_relax(void) { __asm__ __volatile__("yield" ::: "memory"); }
+/* PD_PIPE (2026-12-10, video_miyoo.c): the N64's own pipeline. The worker thread (core 1) runs the whole frame --
+ * display list, triangles, its rows -- while the game thread (core 0) runs the next frame's logic; when the game has
+ * built its next display list it waits for the frame in flight and, waiting, draws the queue's rows (the PD_ASYNC
+ * worker's part: gfx_soft_pipe_consume). The renderer's thread is then the producer; the queue runs only while the
+ * game thread is there to take it (sPipeOnline), else that thread draws every row itself. The batches' shares
+ * (split_post, batch_raster) are off: they hand rows to the worker thread, which is now the renderer. */
+static int sPipe SAVESTATE_EXCLUDE;
+static volatile int sPipeOnline SAVESTATE_EXCLUDE, sPipeGo SAVESTATE_EXCLUDE, sPipeAck SAVESTATE_EXCLUDE;
+void gfx_soft_pipe_set(int on) { sPipe = on != 0; }
+static inline bool split_ok(void) { return miyoo_worker_ready() && !sPipe; }
 static inline int poll_ld(void) { return __atomic_load_n(&sPollState, __ATOMIC_ACQUIRE); }
 static inline bool poll_cas(int from, int to) {
     return __atomic_compare_exchange_n(&sPollState, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -4245,7 +4255,7 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
     int yend = maxy;
     SplitJob job;
     bool split = false;
-    if (!tlSplit && tlRowHi == 0x7fffffff && sDefOp != DEF_OP_MARK && miyoo_worker_ready() && maxy - y0 >= sSplitRows) {
+    if (!tlSplit && tlRowHi == 0x7fffffff && sDefOp != DEF_OP_MARK && split_ok() && maxy - y0 >= sSplitRows) {
         const int ym = split_row(v0, v1, v2, area, minx, maxx, y0, maxy);
         if (ym > y0 && ym < maxy) {
             /* a switch the rows read and set on first use, set here first so the two threads never race on it */
@@ -4777,7 +4787,7 @@ static int batch_split_row(const SoftVtx *v, int n, int ylo, int yhi) {
  * poll: the game thread's audio poll between triangles (gfx_soft_draw_triangles'), its time added to *away. */
 static uint32_t (*sBatchPoll)(void) SAVESTATE_EXCLUDE;
 static int batch_raster(const SoftVtx *v, int n, int *res, uint32_t *pollwork, uint32_t *away) {
-    if (n < 2 || tlSplit || tlRowHi != 0x7fffffff || !miyoo_worker_ready() || sDefOp == DEF_OP_MARK) return 0;
+    if (n < 2 || tlSplit || tlRowHi != 0x7fffffff || !split_ok() || sDefOp == DEF_OP_MARK) return 0;
     const int lo = sScY0 > 0 ? sScY0 : 0, hi = sScY1 < sH ? sScY1 : sH;
     const int ym = batch_split_row(v, n, lo, hi);
     if (ym < 0) return 0;
@@ -5170,7 +5180,8 @@ static void aq_stop(void) {
     if (!sAqRunning) return;
     aq_drain();
     __atomic_store_n(&sAqStopReq, 1, __ATOMIC_RELEASE);
-    miyoo_worker_wait();
+    if (sPipe) { const int g = __atomic_load_n(&sPipeGo, __ATOMIC_ACQUIRE); while (__atomic_load_n(&sPipeAck, __ATOMIC_ACQUIRE) != g) split_relax(); }
+    else miyoo_worker_wait();
     sAqStopReq = 0;
     sAqRunning = false;
 }
@@ -5181,6 +5192,7 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
     const uint32_t nv = (uint32_t)((bytes + sizeof(SoftVtx) - 1) / sizeof(SoftVtx));
     if (bytes && (nv == 0 || nv > AQ_VTX / 2)) return false;
     if (!bytes && type <= AQ_SPRITES) return false;
+    if (sPipe && !sAqRunning && !__atomic_load_n(&sPipeOnline, __ATOMIC_ACQUIRE)) return false; /* (PD_PIPE: no taker) */
     tl_push();
     aq_epoch_begin();
     uint32_t v0 = sAqVHead;
@@ -5238,9 +5250,9 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
     __atomic_store_n(&sAqHead, sAqHead + 1, __ATOMIC_RELEASE);
     sAqJobs++;
     if (!sAqRunning) { /* the worker: the poller (batch_raster's shares) off first, then the queue's loop */
-        split_stop();
         sAqRunning = true;
-        miyoo_worker_run(aq_worker, NULL);
+        if (sPipe) __atomic_add_fetch(&sPipeGo, 1, __ATOMIC_ACQ_REL); /* (PD_PIPE: the game thread takes it) */
+        else { split_stop(); miyoo_worker_run(aq_worker, NULL); }
     }
     return true;
 }
@@ -6072,7 +6084,7 @@ static void gfx_soft_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t 
     if (tj_later) { aq_drain(); tj_mark_do(v, num_tris); } /* (not queued after all: here, after the worker's) */
     /* the second core: the batch's rows shared (batch_raster), chunk by chunk; not with GE_PICK, the trace or the
      * half-resolution sky pass (their per-triangle code below) */
-    if (!sSkyPass && sPickX < 0 && !(gfx_trace_frames > 0) && num_tris >= 2 && miyoo_worker_ready()) {
+    if (!sSkyPass && sPickX < 0 && !(gfx_trace_frames > 0) && num_tris >= 2 && split_ok()) {
         static int res[BATCH_MAX] SAVESTATE_EXCLUDE;
         size_t done = 0;
         sBatchPoll = hh_rsp_poll;
@@ -6772,7 +6784,27 @@ void gfx_soft_frame_wait(void) {
 #endif
 }
 /* savestate.c, before a state is written or read: the worker idle */
+/* PD_PIPE: the game thread, until *done (the frame in flight drawn): the queue's rows whenever it runs */
+void gfx_soft_pipe_consume(volatile int *done) {
+#if defined(MIYOO)
+    __atomic_store_n(&sPipeOnline, 1, __ATOMIC_RELEASE);
+    for (;;) {
+        const int g = __atomic_load_n(&sPipeGo, __ATOMIC_ACQUIRE);
+        if (g != __atomic_load_n(&sPipeAck, __ATOMIC_ACQUIRE)) {
+            aq_worker(NULL); /* (returns at the renderer's aq_stop) */
+            __atomic_store_n(&sPipeAck, g, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (__atomic_load_n(done, __ATOMIC_ACQUIRE)) break;
+        split_relax();
+    }
+    __atomic_store_n(&sPipeOnline, 0, __ATOMIC_RELEASE);
+#else
+    (void)done;
+#endif
+}
 void gfx_savestate_quiesce(void) {
+    { extern void videoPipeSync(void) __attribute__((weak)); if (videoPipeSync) videoPipeSync(); } /* (PD_PIPE) */
 #if defined(MIYOO)
     aq_stop();
     if (sAqDeferred) { sAqDeferred = false; aq_account(); }
@@ -7270,7 +7302,7 @@ static void gfx_soft_end_frame(void) {
     fill_edge_strip();
 #if defined(MIYOO)
     aq_frame_end(ov); /* PD_ASYNC: its worker loop ends with the frame (PD_OVERLAP: later), the split row moves */
-    if (miyoo_worker_ready() && !sAqRunning) split_stop(); /* the second core sleeps until the next frame's first big triangle */
+    if (split_ok() && !sAqRunning) split_stop(); /* the second core sleeps until the next frame's first big triangle */
 #endif
 }
 static void gfx_soft_finish_render(void) { }

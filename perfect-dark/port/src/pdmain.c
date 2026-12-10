@@ -555,6 +555,9 @@ void mainLoop(void)
 			}
 		}
 
+#ifdef PLATFORM_MIYOO
+		{ extern void videoPipeSync(void); videoPipeSync(); } /* PD_PIPE: the last frame drawn before the stage's memory goes */
+#endif
 		lvStop();
 		mempDisablePool(MEMPOOL_STAGE);
 		mempDisablePool(MEMPOOL_7);

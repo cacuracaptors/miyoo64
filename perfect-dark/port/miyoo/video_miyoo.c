@@ -106,6 +106,60 @@ static void startIfPending(void)
 	}
 }
 
+/* PD_PIPE=1 (2026-12-10): the N64's pipeline. The renderer runs each frame on the second core's worker thread
+ * (gfx_start_frame, the display list, gfx_end_frame and the frame's tools: render_job) while the game thread runs
+ * the next frame's logic and builds its display list; at videoEndFrame the game thread waits for the frame in flight,
+ * drawing its queued rows meanwhile (gfx_soft_pipe_consume), and hands the new frame over. One frame in flight, as
+ * gfxSwapBuffers' two display list and vertex buffers allow (the N64's CPU built the next frame while its RDP drew
+ * this one). Anything that reads the renderer from the game thread first waits for it (videoPipeSync): the
+ * framebuffer copies and captures, the filter change, a stage change, a savestate. Input is read in the renderer's
+ * frame start, as before. */
+static s32 sPipe = -1;
+static volatile int sPipeDone;
+static s32 sPipeBusy;
+#define PIPE_LISTS 4
+static Gfx *sPipeCmds[PIPE_LISTS], *sPipeJob[PIPE_LISTS];
+static s32 sPipeN, sPipeJobN;
+static volatile u64 sPipeRenderUs;
+void videoPipeSync(void);
+static s32 pipeOn(void)
+{
+	if (sPipe < 0) {
+		extern int miyoo_worker_ready(void);
+		extern int gfx_soft_overlap_on(void);
+		const char *e = getenv("PD_PIPE");
+		sPipe = e && e[0] == '1' && miyoo_worker_ready() && !gfx_soft_overlap_on();
+		extern void gfx_soft_pipe_set(int on);
+		gfx_soft_pipe_set(sPipe);
+		if (sPipe) {
+			sysLogPrintf(LOG_NOTE, "video: PD_PIPE on (the renderer on the second core, one frame in flight)");
+			atexit(videoPipeSync); /* (no frame left drawing while the program ends) */
+		}
+	}
+	return sPipe;
+}
+static void renderJob(void *unused)
+{
+	(void)unused;
+	const u64 t0 = sysGetMicroseconds();
+	gfx_start_frame();
+	for (s32 i = 0; i < sPipeJobN; i++) gfx_run(sPipeJob[i]);
+	gfx_end_frame();
+	extern void pdToolsFrame(void);
+	pdToolsFrame();
+	sPipeRenderUs = sysGetMicroseconds() - t0;
+	__atomic_store_n(&sPipeDone, 1, __ATOMIC_RELEASE);
+}
+void videoPipeSync(void)
+{
+	if (!sPipeBusy) return;
+	extern void gfx_soft_pipe_consume(volatile int *done);
+	extern void miyoo_worker_wait(void);
+	gfx_soft_pipe_consume(&sPipeDone);
+	miyoo_worker_wait();
+	sPipeBusy = 0;
+}
+
 void videoStartFrame(void)
 {
 	if (initDone) {
@@ -120,7 +174,9 @@ void videoStartFrame(void)
 		submitT0 = now;
 		extern int gfx_soft_overlap_on(void);
 		startIfPending(); /* (a frame that never used the renderer: its start now, before the next one's) */
-		if (gfx_soft_overlap_on()) {
+		if (pipeOn()) {
+			sPipeN = 0; /* (the renderer's start comes with the frame, at videoEndFrame) */
+		} else if (gfx_soft_overlap_on()) {
 			sStartPending = 1;
 		} else {
 			gfx_start_frame();
@@ -131,6 +187,11 @@ void videoStartFrame(void)
 
 void videoSubmitCommands(Gfx *cmds)
 {
+	if (initDone && pipeOn()) {
+		if (sPipeN < PIPE_LISTS) sPipeCmds[sPipeN++] = cmds;
+		else sysLogPrintf(LOG_WARNING, "video: PD_PIPE: more than %d display lists in a frame, one dropped", PIPE_LISTS);
+		return;
+	}
 	if (initDone) {
 		startIfPending();
 		const u64 t0 = sysGetMicroseconds();
@@ -145,7 +206,19 @@ void videoEndFrame(void)
 		return;
 	}
 	startIfPending();
-	{
+	if (pipeOn()) {
+		const u64 t0 = sysGetMicroseconds();
+		videoPipeSync(); /* the frame in flight (its rows drawn here meanwhile) */
+		sPipeJobN = sPipeN;
+		for (s32 i = 0; i < sPipeN; i++) sPipeJob[i] = sPipeCmds[i];
+		sPipeN = 0;
+		__atomic_store_n(&sPipeDone, 0, __ATOMIC_RELEASE);
+		sPipeBusy = 1;
+		extern void miyoo_worker_run(void (*fn)(void *), void *arg);
+		miyoo_worker_run(renderJob, NULL);
+		frameRenderUs = sPipeRenderUs; /* (PERF: the last frame the renderer finished) */
+		g_PerfSleepUs += sysGetMicroseconds() - t0; /* (PERF's "pace": the game thread's wait, rows drawn in it) */
+	} else {
 		const u64 t0 = sysGetMicroseconds();
 		gfx_end_frame();
 		/* PD_SLOWFRAME=<ms> (tests): every frame takes at least that long (the audio check) */
@@ -156,8 +229,6 @@ void videoEndFrame(void)
 			if (spent < (u64)slow * 1000) SDL_Delay((u32)((slow * 1000 - spent) / 1000));
 		}
 		frameRenderUs += sysGetMicroseconds() - t0;
-	}
-	{
 		extern void pdToolsFrame(void); /* pd_tools.c: PD_PROF, PD_FRAMEHASH */
 		pdToolsFrame();
 	}
@@ -288,7 +359,7 @@ void videoSetCenterWindow(s32 center) { (void)center; }
 static s32 texFilter = 1;
 static f32 vidGlareBrightness = 1.f, vidOverexposureScale = 1.f;
 static void startIfPending(void);
-static void applyTexFilter(void) { startIfPending(); extern int gfx_soft_bilinear; gfx_soft_bilinear = texFilter != 0; }
+static void applyTexFilter(void) { videoPipeSync(); startIfPending(); extern int gfx_soft_bilinear; gfx_soft_bilinear = texFilter != 0; }
 u32 videoGetTextureFilter(void) { return texFilter; }
 s32 videoGetTextureFilter2D(void) { return 1; }
 u32 videoGetAnisotropicFilter(void) { return 0; }
@@ -369,6 +440,7 @@ void videoSetFramebuffer(s32 target) { (void)target; }
 void videoResetFramebuffer(void) {}
 void videoCopyFramebuffer(s32 dst, s32 src, s32 left, s32 top)
 {
+	videoPipeSync();
 	startIfPending();
 	extern void gfx_soft_read_rgba16(int x, int y, int w, int h, uint8_t *dst);
 	int w, h;
@@ -394,6 +466,7 @@ u32 videoBlurGen(void) { return sBlurGen; }
 
 void videoCaptureBlur(u8 *dst, s32 w, s32 h)
 {
+	videoPipeSync();
 	startIfPending();
 	sBlurGen++;
 	extern uint32_t *gfx_soft_get_framebuffer(int *w, int *h);
