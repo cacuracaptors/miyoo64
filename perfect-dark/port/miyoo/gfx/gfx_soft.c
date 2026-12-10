@@ -5155,7 +5155,12 @@ static void aq_worker(void *unused) {
  * row-split triangle batches of the same split) -- see sAqCutRow */
 static void aq_help(void) {
     const uint32_t tail0 = __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE), end = sAqHead;
-    if (end - tail0 < 2 || !sAqHelp) return;
+    /* PD_ASYNC_HELP1 (default 1, 0: two or more batches as before): the batch in hand alone shared too -- its
+     * triangles from the one the worker is on (sAqAckTri) keep above the cut, the game thread draws them below it.
+     * With PD_PIPE the drains' waits were ~2.8 ms a frame, mostly one big batch left */
+    static int one = -1;
+    if (one < 0) { const char *e = getenv("PD_ASYNC_HELP1"); one = !(e && e[0] == '0'); }
+    if (end - tail0 < (one ? 1u : 2u) || !sAqHelp) return;
     const AqJob *const jt = &sAq[tail0 % AQ_N];
     for (uint32_t t = tail0; t != end; t++) {
         const AqJob *const j = &sAq[t % AQ_N];
