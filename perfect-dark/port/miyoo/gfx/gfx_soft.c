@@ -3727,11 +3727,16 @@ void gfx_soft_pipe_set(int on) { sPipe = on != 0; }
  * with the game thread waiting). OFF (PD_PIPE2D=1 on): 44.7 -> 41.6 fps -- after the first 2D job every batch goes whole
  * to the game thread (sAqWhole), as PD_OVERLAP found. */
 static int sPipe2d SAVESTATE_EXCLUDE = -1;
-static inline bool sAqPipe2d(void) {
-    if (!sPipe) return false;
-    if (sPipe2d < 0) { const char *e = getenv("PD_PIPE2D"); sPipe2d = e && e[0] == '1'; }
-    return sPipe2d > 0;
+static inline int pipe2d_mode(void) {
+    if (!sPipe) return 0;
+    if (sPipe2d < 0) { const char *e = getenv("PD_PIPE2D"); sPipe2d = e && e[0] == '1' ? 1 : e && e[0] == '0' ? 0 : 2; }
+    return sPipe2d;
 }
+static inline bool sAqPipe2d(void) { return pipe2d_mode() == 1; } /* (whole jobs) */
+/* PD_PIPE's default (PD_PIPE2D unset): a 2D call split by rows as the triangles are -- the renderer draws its rows
+ * above the stretch's split row now (the scissor's bottom there), the game thread the rows below from the queue (the
+ * job's scissor top there): the same pixels, each row's calls in order, no whole jobs. */
+static bool sAqPushSplit SAVESTATE_EXCLUDE;
 static inline bool split_ok(void) { return miyoo_worker_ready() && !sPipe; }
 static inline int poll_ld(void) { return __atomic_load_n(&sPollState, __ATOMIC_ACQUIRE); }
 static inline bool poll_cas(int from, int to) {
@@ -5048,7 +5053,10 @@ static void aq_run(AqJob *j, int rowhi, uint32_t t) {
     uint32_t px = 0;
     if (j->type != AQ_TRIS) {
         tlSplit = NULL; /* (the 2D path and the fills are not raster_tri's) */
-        if (j->type == AQ_SPRITES) sprites_draw_any(&sAqVtx[j->v0 % AQ_VTX], (size_t)j->ntris, j->flip, j->bil2d);
+        if (j->type == AQ_SPRITES) {
+            if (!j->whole && sScY0 < j->ylo) sScY0 = j->ylo; /* (a split 2D call: the rows from ylo) */
+            sprites_draw_any(&sAqVtx[j->v0 % AQ_VTX], (size_t)j->ntris, j->flip, j->bil2d);
+        }
         else if (j->type == AQ_TJFILL) tj_fill();
         else aq_clearz();
         tlRowLo = 0; tlRowHi = 0x7fffffff; tlRv = &gRv; tlRx = &gRx;
@@ -5250,10 +5258,10 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
     j->sj.ylo = ylo;
     j->ylo = ylo; j->h = sH; j->cat = aq_cat(); j->ntris = (int)ntris; j->v0 = v0; j->vend = vend;
     j->type = type;
-    j->whole = type != AQ_TRIS || sAqWhole;
+    j->whole = (type != AQ_TRIS && !sAqPushSplit) || sAqWhole;
     j->mark = type == AQ_TRIS && sAqMarkNext; sAqMarkNext = false;
     { extern bool gfx_soft_rect_flip; extern bool gfx_soft_2d_bilin; j->flip = gfx_soft_rect_flip; j->bil2d = gfx_soft_2d_bilin != 0; }
-    if (type != AQ_TRIS) sAqWhole = true;
+    if (type != AQ_TRIS && !sAqPushSplit) sAqWhole = true;
     if (bytes) memcpy(&sAqVtx[v0 % AQ_VTX], v, bytes);
     j->ep = sAqEp < 0 ? 0 : sAqEp;
     sAqVHead = vend;
@@ -6680,7 +6688,7 @@ static void sprites_draw_any(const void *q, size_t n, bool rflip, bool bil2d) { 
  * becomes the deferred clear, sNatStale: the game thread's) */
 static bool aq_sprites_ok(const Vtx2D *q, size_t n) {
     extern int gfx_trace_frames;
-    if (!sAqRunning || !(gfx_soft_overlap_on() || sAqPipe2d()) || !sUnified || sDefN || sSkyPass || sPickX >= 0 || gfx_trace_frames > 0 || n == 0) return false;
+    if (!sAqRunning || !(gfx_soft_overlap_on() || pipe2d_mode()) || !sUnified || sDefN || sSkyPass || sPickX >= 0 || gfx_trace_frames > 0 || n == 0) return false;
     const bool texd = sCurShader && (sCurShader->cc.used_textures[0] || sCurShader->cc.used_textures[1]) && sTex[sBoundTex[0]].valid;
     if (!texd)
         for (size_t i = 0; i < n; i++) {
@@ -6720,7 +6728,19 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num
 #endif
 
 #if defined(MIYOO)
-    if (queued) { target_ready(); if (!aq_push(AQ_SPRITES, q, num_sprites, 0)) { aq_drain(); sprites_draw(q, num_sprites, gfx_soft_rect_flip, gfx_soft_2d_bilin != 0); } }
+    if (queued && pipe2d_mode() == 2) { /* (PD_PIPE: split by rows) */
+        target_ready();
+        aq_epoch_begin();
+        const int ym = aq_row();
+        sAqPushSplit = true;
+        const bool pushed = ym < sH && aq_push(AQ_SPRITES, q, num_sprites, ym);
+        sAqPushSplit = false;
+        if (!pushed) aq_drain();
+        const int sy1 = sScY1;
+        if (pushed && sScY1 > ym) sScY1 = ym;
+        sprites_draw(q, num_sprites, gfx_soft_rect_flip, gfx_soft_2d_bilin != 0);
+        sScY1 = sy1;
+    } else if (queued) { target_ready(); if (!aq_push(AQ_SPRITES, q, num_sprites, 0)) { aq_drain(); sprites_draw(q, num_sprites, gfx_soft_rect_flip, gfx_soft_2d_bilin != 0); } }
     else
 #endif
     sprites_draw(q, num_sprites, gfx_soft_rect_flip, gfx_soft_2d_bilin != 0);
