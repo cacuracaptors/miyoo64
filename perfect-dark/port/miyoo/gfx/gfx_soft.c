@@ -4878,12 +4878,13 @@ static volatile int sAqStopReq SAVESTATE_EXCLUDE;
 static volatile int sAqCutRow SAVESTATE_EXCLUDE;
 static volatile uint32_t sAqCutEnd SAVESTATE_EXCLUDE, sAqCutGen SAVESTATE_EXCLUDE, sAqAckIdx SAVESTATE_EXCLUDE,
     sAqAckGen SAVESTATE_EXCLUDE;
+static volatile int sAqAckTri SAVESTATE_EXCLUDE; /* the batch in hand: its first triangle the cut applies to */
 /* PD_ASYNC_BAL (default 1; 0: the split row as before): every batch the worker's whole, and the game thread takes the
  * lower half of the queued batches' rows whenever PD_ASYNC_BAL_N (default 6) or more wait -- the work goes to whichever
  * core is free, frame stretch or not */
 static int sAqBal SAVESTATE_EXCLUDE = -1, sAqBalN SAVESTATE_EXCLUDE = 6;
 static uint32_t sAqBalHelps SAVESTATE_EXCLUDE;
-static uint32_t sAqHelpedEnd SAVESTATE_EXCLUDE; /* the game thread drew the lower rows of every cut batch before this */
+static volatile uint32_t sAqHelpedEnd SAVESTATE_EXCLUDE; /* the game thread drew the lower rows of every cut batch before this */
 static uint64_t sAqLogBalHelps SAVESTATE_EXCLUDE;
 static uint32_t sAqAckWaitUs SAVESTATE_EXCLUDE; /* the game thread's waits for the worker to finish the batch it was on */
 static uint64_t sAqLogAckWait SAVESTATE_EXCLUDE;
@@ -4975,7 +4976,7 @@ static void aq_epoch_begin(void) {
     __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL);
 }
 static inline int aq_row(void) { return (int)(((uint32_t)sH * sAqFrac[sAqEp < 0 ? 0 : sAqEp]) >> 16); }
-static void aq_run(AqJob *j, int rowhi) {
+static void aq_run(AqJob *j, int rowhi, uint32_t t) {
     tlRv = &j->rv; tlRx = &j->rx; tlSplit = &j->sj; tlRowLo = j->ylo; tlRowHi = rowhi;
     uint32_t px = 0;
     if (j->type != AQ_TRIS) {
@@ -4988,7 +4989,24 @@ static void aq_run(AqJob *j, int rowhi) {
     }
     if (j->mark) tj_mark_do(&sAqVtx[j->v0 % AQ_VTX], (size_t)j->ntris);
     uint32_t tc[6] = { 0 };
+    uint32_t g0 = __atomic_load_n(&sAqCutGen, __ATOMIC_ACQUIRE);
     for (int i = 0; i < j->ntris; i++) {
+        /* a help while this batch is in hand (it is before the help's end, being queued): its triangles from here
+         * keep to the rows above the cut, acknowledged at (t, i) -- the game thread need not wait for the batch */
+        if (rowhi == 0x7fffffff && (int32_t)(t - __atomic_load_n(&sAqHelpedEnd, __ATOMIC_ACQUIRE)) >= 0) {
+            /* (a batch an earlier help left whole to the worker stays whole) */
+            const uint32_t g = __atomic_load_n(&sAqCutGen, __ATOMIC_ACQUIRE);
+            if (g != g0) {
+                g0 = g;
+                if (__atomic_load_n(&sAqAckGen, __ATOMIC_ACQUIRE) != g) {
+                    rowhi = __atomic_load_n(&sAqCutRow, __ATOMIC_ACQUIRE);
+                    tlRowHi = rowhi;
+                    __atomic_store_n(&sAqAckIdx, t, __ATOMIC_RELAXED);
+                    __atomic_store_n(&sAqAckTri, i, __ATOMIC_RELAXED);
+                    __atomic_store_n(&sAqAckGen, g, __ATOMIC_RELEASE);
+                }
+            }
+        }
         const uint32_t k = (j->v0 + (uint32_t)i * 3u) % AQ_VTX;
         const int n = raster_tri(&sAqVtx[k], &sAqVtx[k + 1], &sAqVtx[k + 2], true);
         if (n > 0) px += (uint32_t)n;
@@ -5020,10 +5038,11 @@ static void aq_worker(void *unused) {
                 rowhi = __atomic_load_n(&sAqCutRow, __ATOMIC_ACQUIRE);
                 if (__atomic_load_n(&sAqAckGen, __ATOMIC_ACQUIRE) != g) {
                     __atomic_store_n(&sAqAckIdx, t, __ATOMIC_RELAXED);
+                    __atomic_store_n(&sAqAckTri, 0, __ATOMIC_RELAXED);
                     __atomic_store_n(&sAqAckGen, g, __ATOMIC_RELEASE);
                 }
             }
-            aq_run(j, rowhi);
+            aq_run(j, rowhi, t);
             t++;
             __atomic_store_n(&sAqVTail, j->vend, __ATOMIC_RELEASE);
             __atomic_store_n(&sAqTail, t, __ATOMIC_RELEASE);
@@ -5033,6 +5052,7 @@ static void aq_worker(void *unused) {
         {   const uint32_t g = __atomic_load_n(&sAqCutGen, __ATOMIC_ACQUIRE); /* (nothing left: acknowledged at t) */
             if (__atomic_load_n(&sAqAckGen, __ATOMIC_ACQUIRE) != g) {
                 __atomic_store_n(&sAqAckIdx, t, __ATOMIC_RELAXED);
+                __atomic_store_n(&sAqAckTri, 0, __ATOMIC_RELAXED);
                 __atomic_store_n(&sAqAckGen, g, __ATOMIC_RELEASE);
             } }
         if (!idle) { idle = true; idle0 = port_time_us(); ep0 = __atomic_load_n(&sAqEpoch, __ATOMIC_ACQUIRE); n = 0; }
@@ -5061,13 +5081,14 @@ static void aq_help(void) {
     while (__atomic_load_n(&sAqAckGen, __ATOMIC_ACQUIRE) != g) split_relax();
     sAqAckWaitUs += port_time_us() - ta;
     uint32_t a = __atomic_load_n(&sAqAckIdx, __ATOMIC_RELAXED);
-    if ((int32_t)(a - sAqHelpedEnd) < 0) a = sAqHelpedEnd; /* an earlier help's batches: drawn already */
-    sAqHelpedEnd = end;
-    for (uint32_t t = a; (int32_t)(t - end) < 0; t++) { /* their rows from m down, in order */
+    int i0 = __atomic_load_n(&sAqAckTri, __ATOMIC_RELAXED); /* (the batch the worker had in hand: from there) */
+    if ((int32_t)(a - sAqHelpedEnd) < 0) { a = sAqHelpedEnd; i0 = 0; } /* an earlier help's batches: drawn already */
+    __atomic_store_n(&sAqHelpedEnd, end, __ATOMIC_RELEASE);
+    for (uint32_t t = a; (int32_t)(t - end) < 0; t++, i0 = 0) { /* their rows from m down, in order */
         AqJob *const j = &sAq[t % AQ_N];
         SplitJob sj = j->sj;
         tlRv = &j->rv; tlRx = &j->rx; tlSplit = &sj; tlRowLo = m;
-        for (int i = 0; i < j->ntris; i++) {
+        for (int i = i0; i < j->ntris; i++) {
             const uint32_t k = (j->v0 + (uint32_t)i * 3u) % AQ_VTX;
             const int px = raster_tri(&sAqVtx[k], &sAqVtx[k + 1], &sAqVtx[k + 2], true);
             if (px > 0) sCatG[j->cat] += (uint32_t)px;
