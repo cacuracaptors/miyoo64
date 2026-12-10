@@ -216,6 +216,11 @@ void videoEndFrame(void)
 		sPipeBusy = 1;
 		extern void miyoo_worker_run(void (*fn)(void *), void *arg);
 		miyoo_worker_run(renderJob, NULL);
+		{ /* PD_PIPE_SERIAL=1 (tests): the frame drawn before the game goes on, as without PD_PIPE but on the renderer's thread */
+			static s32 serial = -1;
+			if (serial < 0) { const char *e = getenv("PD_PIPE_SERIAL"); serial = e && e[0] == '1'; }
+			if (serial) videoPipeSync();
+		}
 		frameRenderUs = sPipeRenderUs; /* (PERF: the last frame the renderer finished) */
 		g_PerfSleepUs += sysGetMicroseconds() - t0; /* (PERF's "pace": the game thread's wait, rows drawn in it) */
 	} else {

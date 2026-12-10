@@ -205,6 +205,61 @@ static void prof_init(void)
 
 /* ---- once per finished frame (video_miyoo.c videoEndFrame) ---- */
 
+/* PD_SHOTS_PNG=1: the shots as PNG (stored deflate blocks, no compression), which the agent's image viewer opens */
+static u32 pngCrcTab[256];
+static u32 pngCrc(u32 c, const u8 *b, size_t n)
+{
+	if (!pngCrcTab[1]) {
+		for (u32 i = 0; i < 256; i++) { u32 x = i; for (int k = 0; k < 8; k++) x = x & 1 ? 0xEDB88320u ^ (x >> 1) : x >> 1; pngCrcTab[i] = x; }
+	}
+	for (size_t i = 0; i < n; i++) c = pngCrcTab[(c ^ b[i]) & 0xff] ^ (c >> 8);
+	return c;
+}
+static void pngBe32(u8 *b, u32 v) { b[0] = (u8)(v >> 24); b[1] = (u8)(v >> 16); b[2] = (u8)(v >> 8); b[3] = (u8)v; }
+static void pngChunk(FILE *f, const char *type, const u8 *data, u32 len)
+{
+	u8 hdr[8];
+	pngBe32(hdr, len); memcpy(hdr + 4, type, 4);
+	fwrite(hdr, 1, 8, f);
+	if (len) fwrite(data, 1, len, f);
+	u32 c = pngCrc(0xFFFFFFFFu, hdr + 4, 4);
+	c = pngCrc(c, data, len) ^ 0xFFFFFFFFu;
+	u8 cb[4]; pngBe32(cb, c); fwrite(cb, 1, 4, f);
+}
+static void pngWrite(FILE *f, const uint32_t *p, int w, int h)
+{
+	static const u8 sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+	fwrite(sig, 1, 8, f);
+	u8 ihdr[13];
+	pngBe32(ihdr, (u32)w); pngBe32(ihdr + 4, (u32)h);
+	ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = ihdr[11] = ihdr[12] = 0;
+	pngChunk(f, "IHDR", ihdr, 13);
+	const size_t raw = (size_t)h * (1 + 3 * (size_t)w);
+	const size_t nblk = (raw + 65534) / 65535;
+	u8 *z = malloc(2 + raw + nblk * 5 + 4);
+	u8 *r = malloc(raw);
+	if (!z || !r) { free(z); free(r); return; }
+	size_t o = 0;
+	for (int y = 0; y < h; y++) {
+		r[o++] = 0;
+		for (int x = 0; x < w; x++) { const uint32_t c = p[y * w + x]; r[o++] = (u8)(c >> 16); r[o++] = (u8)(c >> 8); r[o++] = (u8)c; }
+	}
+	size_t zo = 0;
+	z[zo++] = 0x78; z[zo++] = 0x01;
+	u32 a = 1, b = 0;
+	for (size_t i = 0; i < raw; i++) { a = (a + r[i]) % 65521u; b = (b + a) % 65521u; }
+	for (size_t i = 0; i < raw; i += 65535) {
+		const size_t n = raw - i < 65535 ? raw - i : 65535;
+		z[zo++] = i + n >= raw ? 1 : 0;
+		z[zo++] = (u8)n; z[zo++] = (u8)(n >> 8); z[zo++] = (u8)~n; z[zo++] = (u8)(~n >> 8);
+		memcpy(z + zo, r + i, n); zo += n;
+	}
+	pngBe32(z + zo, (b << 16) | a); zo += 4;
+	pngChunk(f, "IDAT", z, (u32)zo);
+	pngChunk(f, "IEND", NULL, 0);
+	free(z); free(r);
+}
+
 void pdToolsFrame(void)
 {
 	static int sHash = -1;
@@ -250,9 +305,13 @@ void pdToolsFrame(void)
 			const uint32_t *p = gfx_soft_get_framebuffer(&w, &h);
 			const char *d = getenv("PD_SHOTS_DIR");
 			char path[512];
-			snprintf(path, sizeof(path), "%s/shot_%u.ppm", d && d[0] ? d : (getenv("PD_DATA") ? getenv("PD_DATA") : "."), sShotFrame);
+			const int png = getenv("PD_SHOTS_PNG") != NULL;
+			snprintf(path, sizeof(path), "%s/shot_%u.%s", d && d[0] ? d : (getenv("PD_DATA") ? getenv("PD_DATA") : "."), sShotFrame, png ? "png" : "ppm");
 			FILE *f = p && w > 0 && h > 0 ? fopen(path, "wb") : NULL;
-			if (f) {
+			if (f && png) {
+				pngWrite(f, p, w, h);
+				fclose(f);
+			} else if (f) {
 				fprintf(f, "P6\n%d %d\n255\n", w, h);
 				for (int k = 0; k < w * h; k++) { const uint8_t c[3] = { (uint8_t)(p[k] >> 16), (uint8_t)(p[k] >> 8), (uint8_t)p[k] }; fwrite(c, 1, 3, f); }
 				fclose(f);
