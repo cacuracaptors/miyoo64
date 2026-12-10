@@ -608,6 +608,14 @@ void mainTick(void)
 				}
 			}
 
+#ifdef PLATFORM_MIYOO
+			{ /* PD_PIPE_AT=render (tests): the frame in flight drawn before this frame's display list is built (the
+			   logic alone runs beside it) */
+				static s32 atRender = -1;
+				if (atRender < 0) { const char *e = getenv("PD_PIPE_AT"); atRender = e && e[0] == 'r'; }
+				if (atRender) { extern void videoPipeSync(void); videoPipeSync(); }
+			}
+#endif
 			gdl = lvRender(gdl);
 
 			if (debugGetProfileMode() >= 2) {
