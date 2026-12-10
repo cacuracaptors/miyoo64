@@ -88,9 +88,9 @@ volatile u32 g_AudDry SAVESTATE_EXCLUDE, g_AudDrop SAVESTATE_EXCLUDE, g_AudCalls
 volatile u32 g_AudMinFill SAVESTATE_EXCLUDE = 0xffffffff; /* output frames */
 static volatile u32 sReqFrames SAVESTATE_EXCLUDE; /* output frames the card has asked for */
 static volatile u64 sCbUs SAVESTATE_EXCLUDE;      /* when it last asked */
-/* the card's callbacks by their spacing (the PERF line): the longest gap this window, and how many came more than
- * 1.5 callbacks' time after the last -- the audio thread late (the card may have run out under it, unseen here) */
-static volatile u32 sCbMaxUs SAVESTATE_EXCLUDE, sCbLate SAVESTATE_EXCLUDE;
+/* the card's callbacks by their spacing (the PERF line): the longest gap this window (the OS's audio asks in bursts:
+ * ~30 ms is its rhythm; much more is the audio thread late) */
+static volatile u32 sCbMaxUs SAVESTATE_EXCLUDE;
 /* PD_AUDPRIO (default 1, 0: off): the audio thread above the game's own. With PD_PIPE both cores run flat out (the
  * renderer, the game thread drawing rows while it waits, both spinning when idle), and SDL's audio thread -- a few
  * microseconds of copying every 10.7 ms -- waits behind them for the CPU: SCHED_FIFO 1 (it sleeps almost all the
@@ -185,7 +185,6 @@ static void audio_cb(void *ud, Uint8 *stream, int len)
 		if (sCbUs && now > sCbUs) {
 			const u32 d = (u32)(now - sCbUs);
 			if (d > sCbMaxUs) sCbMaxUs = d;
-			if ((u64)d * (u32)sOutRate > (u64)want * 1500000u) sCbLate++;
 		}
 	}
 	sCbUs = sysGetMicroseconds();
@@ -438,9 +437,9 @@ void audioPerfLine(char *buf, u32 size)
 	const u64 us = sCbUs;
 	if (sOpen) SDL_UnlockAudio();
 	const u32 drain = lastUs && us > lastUs ? (u32)((u64)(req - lastReq) * 1000000 / (us - lastUs)) : 0;
-	snprintf(buf, size, "aud dry %u drop %u minfill %d mark %d rate %d cb %u drain %u gaps %u cbmax %.1f late %u",
+	snprintf(buf, size, "aud dry %u drop %u minfill %d mark %d rate %d cb %u drain %u gaps %u cbmax %.1f",
 		g_AudDry, g_AudDrop, g_AudMinFill == 0xffffffffu ? -1 : (s32)g_AudMinFill, audioFillMark(),
-		sOpen ? sOutRate : 0, calls - lastCalls, drain, gaps - lastGaps, sCbMaxUs / 1000.0, sCbLate);
+		sOpen ? sOutRate : 0, calls - lastCalls, drain, gaps - lastGaps, sCbMaxUs / 1000.0);
 	g_AudMinFill = 0xffffffffu;
 	sCbMaxUs = 0;
 	lastCalls = calls;
