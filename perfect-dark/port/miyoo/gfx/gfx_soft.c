@@ -4883,7 +4883,10 @@ static volatile uint32_t sAqCutEnd SAVESTATE_EXCLUDE, sAqCutGen SAVESTATE_EXCLUD
  * core is free, frame stretch or not */
 static int sAqBal SAVESTATE_EXCLUDE = -1, sAqBalN SAVESTATE_EXCLUDE = 6;
 static uint32_t sAqBalHelps SAVESTATE_EXCLUDE;
+static uint32_t sAqHelpedEnd SAVESTATE_EXCLUDE; /* the game thread drew the lower rows of every cut batch before this */
 static uint64_t sAqLogBalHelps SAVESTATE_EXCLUDE;
+static uint32_t sAqAckWaitUs SAVESTATE_EXCLUDE; /* the game thread's waits for the worker to finish the batch it was on */
+static uint64_t sAqLogAckWait SAVESTATE_EXCLUDE;
 static uint32_t sAqHelpJobs SAVESTATE_EXCLUDE;
 /* the log's pixels by kind of draw (both threads): 3D opaque, 3D blended with the depth test, 3D blended without it,
  * the 2D phase's triangles (not its sprites) -- which kind a transparency shortcut would have to win on */
@@ -5054,8 +5057,12 @@ static void aq_help(void) {
     __atomic_store_n(&sAqCutRow, m, __ATOMIC_RELEASE);
     const uint32_t g = __atomic_add_fetch(&sAqCutGen, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&sAqCutEnd, end, __ATOMIC_RELEASE); /* (after the number: see aq_worker) */
+    const uint32_t ta = port_time_us();
     while (__atomic_load_n(&sAqAckGen, __ATOMIC_ACQUIRE) != g) split_relax();
-    const uint32_t a = __atomic_load_n(&sAqAckIdx, __ATOMIC_RELAXED);
+    sAqAckWaitUs += port_time_us() - ta;
+    uint32_t a = __atomic_load_n(&sAqAckIdx, __ATOMIC_RELAXED);
+    if ((int32_t)(a - sAqHelpedEnd) < 0) a = sAqHelpedEnd; /* an earlier help's batches: drawn already */
+    sAqHelpedEnd = end;
     for (uint32_t t = a; (int32_t)(t - end) < 0; t++) { /* their rows from m down, in order */
         AqJob *const j = &sAq[t % AQ_N];
         SplitJob sj = j->sj;
@@ -5082,6 +5089,7 @@ static void aq_drain_at(int line) {
         if (++n >= 200000u) { sched_yield(); n = 0; }
     }
     __atomic_store_n(&sAqCutEnd, sAqHead, __ATOMIC_RELEASE); /* (no batch left before it) */
+    sAqHelpedEnd = sAqHead;
     sAqWhole = false;
     const uint32_t w = port_time_us() - t0;
     if (sAqEp >= 0) sAqWaitEp[sAqEp] += w;
@@ -5245,6 +5253,7 @@ static void aq_account(void) {
     sAqLogWait += w; sAqLogIdle += id; sAqLogJobs += sAqJobs; sAqLogDrains += sAqDrains; sAqLogSync += sAqSync;
     sAqLogHelp += sAqHelpJobs; sAqHelpJobs = 0;
     sAqLogBalHelps += sAqBalHelps; sAqBalHelps = 0;
+    sAqLogAckWait += sAqAckWaitUs; sAqAckWaitUs = 0;
     for (int c = 0; c < 4; c++) { sLogCat[c] += sCatG[c] + sCatW[c]; sCatG[c] = 0; sCatW[c] = 0; }
     for (int c = 0; c < 7; c++) { sLogTri[c] += sTriG[c] + sTriW[c]; sTriG[c] = 0; sTriW[c] = 0; }
     sAqLogFrac += sAqFrac[0]; sAqLogFull += sAqFullUs; sAqLogEps += (uint64_t)(sAqEp + 1); sAqLogFrames++;
@@ -5264,8 +5273,9 @@ static void aq_account(void) {
         port_log("ASYNC tris a frame: rejected %.0f, set up for no pixel %.0f, drawn 1-4 px %.0f, 5-16 %.0f, 17-64 %.0f, 65+ %.0f | across the split row %.0f\n",
                  sLogTri[0] * k, sLogTri[1] * k, sLogTri[2] * k, sLogTri[3] * k, sLogTri[4] * k, sLogTri[5] * k, sLogTri[6] * k);
         memset(sLogTri, 0, sizeof(sLogTri));
-        if (sAqBal > 0) port_log("ASYNC bal: helps %.1f a frame (queue of %d or more)\n", sAqLogBalHelps * k, sAqBalN);
-        sAqLogBalHelps = 0;
+        port_log("ASYNC helps: %.1f a frame in a long queue (PD_ASYNC_BAL, %d or more) | waits for the worker's batch in hand %.2f ms a frame\n",
+                 sAqLogBalHelps * k, sAqBalN, sAqLogAckWait * k / 1000.0);
+        sAqLogBalHelps = 0; sAqLogAckWait = 0;
         port_log("ASYNC 2D a frame: sprite calls %.1f sprites %.1f processor time %.2f ms | screen effects %.1f | frames with 2D %llu, the same 2D as the frame before %llu\n",
                  sLog2dCalls * k, sLog2dSpr * k, sLog2dUs * k / 1000.0, sLogFxN * k, (unsigned long long)sLog2dAny,
                  (unsigned long long)sLog2dSame);
