@@ -563,6 +563,9 @@ static void box_cache_compact(uint32_t now, uint32_t age) {
         sBoxHash[h] = (uint16_t)(i + 1);
     }
 }
+/* PD_PIPE's split 2D (and PD_OVERLAP's queued 2D): the row cache is the renderer thread's; the queue's thread
+ * builds its rows itself (the same texels: the cache only keeps them) */
+static __thread int tlNoBoxCache;
 /* box_row through the cache: the row's texels (into tmp only when the cache is off). */
 static const uint32_t *box_row_cached(uint32_t *tmp, int n, uint32_t texid, const void *px, bool t16, int rowbase,
                                       int32_t uf, int32_t duf, int tw, int ws, int mu, bool premul) {
@@ -576,7 +579,7 @@ static const uint32_t *box_row_cached(uint32_t *tmp, int n, uint32_t texid, cons
             else { free(sBoxPx); free(sBoxEnt); free(sBoxHash); sBoxPx = NULL; sBoxEnt = NULL; sBoxHash = NULL; }
         }
     }
-    if (sBoxState < 0) { box_row(tmp, n, px, t16, rowbase, uf, duf, tw, ws, mu, premul); return tmp; }
+    if (sBoxState < 0 || tlNoBoxCache) { box_row(tmp, n, px, t16, rowbase, uf, duf, tw, ws, mu, premul); return tmp; }
     const uintptr_t key = (uintptr_t)px;
     const uint32_t gen = texid < MAX_TEXTURES ? sTexGen[texid] : 0;
     const uint32_t misc = (uint32_t)n | (uint32_t)ws << 10 | (uint32_t)premul << 12 | (uint32_t)t16 << 13 | (uint32_t)tw << 16;
@@ -5094,6 +5097,7 @@ static void aq_run(AqJob *j, int rowhi, uint32_t t) {
 }
 static void aq_worker(void *unused) {
     (void)unused;
+    tlNoBoxCache = 1;
     uint32_t t = sAqTail, idle0 = 0, n = 0, ep0 = 0;
     bool idle = false;
     for (;;) {
@@ -6184,7 +6188,7 @@ typedef struct __attribute__((aligned(16))) {
 static int sTextV SAVESTATE_EXCLUDE = -1;
 static const uint32_t *box_rows_v(uint32_t *out, int n, uint32_t texid, const void *px, bool t16, float vc, float dv,
                                   int th, int wt, int mv, int32_t uf, int32_t duf, int tw, int ws, int mu, bool premul) {
-    static uint32_t sr[BOX_MAX], sg[BOX_MAX], sb[BOX_MAX], sa[BOX_MAX]; /* sized for BOX_MAX: kept off the stack */
+    static __thread uint32_t sr[BOX_MAX], sg[BOX_MAX], sb[BOX_MAX], sa[BOX_MAX]; /* sized for BOX_MAX: kept off the stack (one set a thread) */
     uint32_t tmp[BOX_MAX], sw = 0;
     int32_t v = to_fix16(vc - dv * 0.5f);
     const int32_t end = v + to_fix16(dv);
