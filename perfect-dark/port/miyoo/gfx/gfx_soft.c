@@ -3743,6 +3743,8 @@ static inline bool sAqPipe2d(void) { return pipe2d_mode() == 1; } /* (whole jobs
  * whole job left), then the split by rows again (aq_whole_now). Measured: image identical but 47.1 -> 42.1 fps in the
  * mission -- the stretches merge (1.3 a frame), the split row runs to 95% and the frame's end waits ~4.4 ms. OFF. */
 static int sFillQ SAVESTATE_EXCLUDE = -1;
+static inline bool pipe_fillq(void);
+static int pipe_fillq_on(void) { return pipe_fillq(); }
 static inline bool pipe_fillq(void) {
     if (!sPipe) return false;
     if (sFillQ < 0) { const char *e = getenv("PD_PIPE_FILLQ"); sFillQ = e && e[0] == '1'; }
@@ -5115,9 +5117,126 @@ static void aq_run(AqJob *j, int rowhi, uint32_t t) {
     sCatW[j->cat] += px;
     for (int b = 0; b < 6; b++) sTriW[b] += tc[b];
 }
+/* PD_BANDS (2026-12-10, PD_PIPE only; default 8, 0: the split row as before): the rows by bands instead of one split
+ * row a stretch. Every batch goes to the queue whole; the target is cut into PD_BANDS bands of rows, each with its own
+ * place in the queue (sBandDone: its next batch). A thread takes a free band (sBandBusy) and draws that band's rows of
+ * its batches in order up to the queue's head, then lets it go -- the game thread whenever it waits, the renderer
+ * whenever a band has PD_BAND_P (default 3) or more batches waiting and at every drain. So whichever core is free draws,
+ * and a drain is shared to its end. The split row's balance left ~2 ms a frame of waiting on each side at different
+ * moments (measured: the renderer ~21 ms a frame in the mission, the game thread idle ~6 ms of it).
+ * Same pixels: a row belongs to one band, a band's batches are drawn in queue order by one thread at a time, with each
+ * batch's own copied state; the triangles cut to the band's rows (tlRowLo/Hi) as a split share is; a 2D call by its
+ * scissor. The queue's tail (the ring's reuse) is the slowest band's place. */
+#define BAND_MAX 16
+static int sBandN SAVESTATE_EXCLUDE = -1, sBandP SAVESTATE_EXCLUDE = 3, sBandH SAVESTATE_EXCLUDE = 30;
+static volatile uint32_t sBandDone[BAND_MAX] SAVESTATE_EXCLUDE;
+static volatile int sBandBusy[BAND_MAX] SAVESTATE_EXCLUDE;
+static int pipe_fillq_on(void);
+static inline int band_on(void) {
+    if (sBandN < 0) {
+        const char *e = getenv("PD_BANDS"), *p = getenv("PD_BAND_P");
+        sBandN = e && e[0] ? atoi(e) : 8;
+        if (sBandN < 0) sBandN = 0;
+        if (sBandN > BAND_MAX) sBandN = BAND_MAX;
+        if (p && p[0]) { sBandP = atoi(p); if (sBandP < 1) sBandP = 1; }
+    }
+    return sPipe && sBandN > 1 && pipe2d_mode() == 2 && !pipe_fillq_on() ? sBandN : 0;
+}
+/* the queue starts (its first batch: sAqTail): every band from there, the bands' height from the target's */
+static void band_start(void) {
+    const int n = band_on();
+    if (!n) return;
+    sBandH = (sH + n - 1) / n;
+    if (sBandH < 1) sBandH = 1;
+    for (int b = 0; b < n; b++) { sBandDone[b] = sAqTail; sBandBusy[b] = 0; }
+}
+/* the tail: the slowest band's place (its vertices' end first, read before the slot can be reused) */
+static void band_pub_tail(void) {
+    const int n = sBandN;
+    uint32_t m = __atomic_load_n(&sBandDone[0], __ATOMIC_ACQUIRE);
+    for (int b = 1; b < n; b++) { const uint32_t d = __atomic_load_n(&sBandDone[b], __ATOMIC_ACQUIRE); if ((int32_t)(d - m) < 0) m = d; }
+    uint32_t cur = __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE);
+    if ((int32_t)(m - cur) <= 0) return;
+    const uint32_t vend = sAq[(m - 1) % AQ_N].vend;
+    uint32_t cv = __atomic_load_n(&sAqVTail, __ATOMIC_ACQUIRE);
+    while ((int32_t)(vend - cv) > 0 && !__atomic_compare_exchange_n(&sAqVTail, &cv, vend, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    while ((int32_t)(m - cur) > 0 && !__atomic_compare_exchange_n(&sAqTail, &cur, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+}
+/* one batch's rows of band b */
+static void band_job(AqJob *j, int b) {
+    const int y0 = b * sBandH, y1 = b == sBandN - 1 ? 0x7fffffff : (b + 1) * sBandH;
+    if (j->type == AQ_TRIS) {
+        SplitJob sj = j->sj; /* (its counts this thread's) */
+        tlRv = &j->rv; tlRx = &j->rx; tlSplit = &sj; tlRowLo = y0 > j->ylo ? y0 : j->ylo; tlRowHi = y1;
+        uint32_t px = 0;
+        if (tlRowLo < tlRowHi)
+            for (int i = 0; i < j->ntris; i++) {
+                const uint32_t k = (j->v0 + (uint32_t)i * 3u) % AQ_VTX;
+                const SoftVtx *a = &sAqVtx[k], *c = &sAqVtx[k + 1], *d = &sAqVtx[k + 2];
+                const float lo = fmin3(a->y, c->y, d->y), hi = fmax3(a->y, c->y, d->y);
+                if (hi <= (float)y0 || lo >= (float)y1) continue; /* (raster_tri's rows lie inside [floor lo, ceil hi); NaN: drawn) */
+                const int n = raster_tri(a, c, d, true);
+                if (n > 0) px += (uint32_t)n;
+            }
+        tlRowLo = 0; tlRowHi = 0x7fffffff; tlSplit = NULL; tlRv = &gRv; tlRx = &gRx;
+        sCatW[j->cat] += px;
+    } else if (j->type == AQ_SPRITES) {
+        RastV rv = j->rv; /* (the band's scissor: its own copy) */
+#pragma push_macro("sScY0")
+#pragma push_macro("sScY1")
+#undef sScY0
+#undef sScY1
+        if (rv.sScY0 < y0) rv.sScY0 = y0;
+        if (rv.sScY1 > y1) rv.sScY1 = y1;
+        const bool rows = rv.sScY0 < rv.sScY1;
+#pragma pop_macro("sScY1")
+#pragma pop_macro("sScY0")
+        if (rows) {
+            tlRv = &rv; tlRx = &j->rx;
+            sprites_draw_any(&sAqVtx[j->v0 % AQ_VTX], (size_t)j->ntris, j->flip, j->bil2d);
+            tlRv = &gRv; tlRx = &gRx;
+        }
+    }
+}
+/* take a free band with work (the one furthest behind, at least minp batches waiting) and draw it up to the head */
+static bool band_any(int minp) {
+    const int n = sBandN;
+    const uint32_t end = __atomic_load_n(&sAqHead, __ATOMIC_ACQUIRE);
+    int best = -1; uint32_t bd = 0;
+    for (int b = 0; b < n; b++) {
+        if (__atomic_load_n(&sBandBusy[b], __ATOMIC_ACQUIRE)) continue;
+        const uint32_t d = __atomic_load_n(&sBandDone[b], __ATOMIC_ACQUIRE);
+        if ((int32_t)(end - d) < minp) continue;
+        if (best < 0 || (int32_t)(d - bd) < 0) { best = b; bd = d; }
+    }
+    if (best < 0) return false;
+    int z = 0;
+    if (!__atomic_compare_exchange_n(&sBandBusy[best], &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true; /* (taken meanwhile: look again) */
+    const int nbc = tlNoBoxCache; tlNoBoxCache = 1; /* (the 2D box row cache is one thread's) */
+    for (uint32_t t = __atomic_load_n(&sBandDone[best], __ATOMIC_ACQUIRE); (int32_t)(end - t) > 0; t++) {
+        band_job(&sAq[t % AQ_N], best);
+        __atomic_store_n(&sBandDone[best], t + 1, __ATOMIC_RELEASE);
+    }
+    tlNoBoxCache = nbc;
+    __atomic_store_n(&sBandBusy[best], 0, __ATOMIC_RELEASE);
+    band_pub_tail();
+    return true;
+}
+/* the game thread (PD_PIPE's consumer): any band's work until the renderer stops the queue */
+static void band_worker(void) {
+    unsigned n = 0;
+    for (;;) {
+        const uint32_t tb0 = port_time_us();
+        if (band_any(1)) { sTlBusy += port_time_us() - tb0; n = 0; continue; } /* (PIPE's "rows drawn") */
+        if (__atomic_load_n(&sAqStopReq, __ATOMIC_ACQUIRE) && __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) == __atomic_load_n(&sAqHead, __ATOMIC_ACQUIRE)) break;
+        split_relax();
+        if ((++n & 1023u) == 0) sched_yield();
+    }
+}
 static void aq_worker(void *unused) {
     (void)unused;
     tlNoBoxCache = 1;
+    if (band_on()) { band_worker(); return; } /* (PD_BANDS) */
     uint32_t t = sAqTail, idle0 = 0, n = 0, ep0 = 0;
     bool idle = false;
     for (;;) {
@@ -5210,6 +5329,10 @@ static void aq_drain_at(int line) {
     if (!sAqRunning || __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) == sAqHead) { sAqWhole = false; return; }
     const uint32_t t0 = port_time_us();
     unsigned n = 0;
+    if (band_on()) { /* PD_BANDS: every band's rest, shared with the game thread */
+        while (__atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) != sAqHead)
+            if (!band_any(1)) { split_relax(); if (++n >= 200000u) { sched_yield(); n = 0; } }
+    } else
     aq_help(); /* two or more batches left: their rows shared */
     while (__atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) != sAqHead) {
         split_relax();
@@ -5252,6 +5375,7 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
         unsigned n = 0;
         while (sAqHead - __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) >= AQ_N ||
                vend - __atomic_load_n(&sAqVTail, __ATOMIC_ACQUIRE) > AQ_VTX) {
+            if (band_on() && band_any(1)) continue; /* (PD_BANDS: the ring's room drawn here) */
             split_relax();
             if (++n >= 200000u) { sched_yield(); n = 0; }
         }
@@ -5299,6 +5423,7 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
     sAqJobs++;
     if (!sAqRunning) { /* the worker: the poller (batch_raster's shares) off first, then the queue's loop */
         sAqRunning = true;
+        band_start(); /* (PD_BANDS: before the game thread can look) */
         if (sPipe) __atomic_add_fetch(&sPipeGo, 1, __ATOMIC_ACQ_REL); /* (PD_PIPE: the game thread takes it) */
         else { split_stop(); miyoo_worker_run(aq_worker, NULL); }
     }
@@ -5314,6 +5439,14 @@ static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t
                     uint64_t *tris, uint64_t *spanpx) {
     aq_epoch_begin();
     if (aq_whole_now()) return aq_push(AQ_TRIS, v, ntris, 0); /* (every row the worker's: see sAqWhole) */
+    if (band_on()) { /* PD_BANDS: whole to the queue; a band that has fallen behind drawn here */
+        sAqPushSplit = true; /* (not a whole job: by bands) */
+        const bool ok = aq_push(AQ_TRIS, v, ntris, 0);
+        sAqPushSplit = false;
+        if (!ok) return false;
+        band_any(sBandP);
+        return true;
+    }
     if (sAqBal > 0) { /* PD_ASYNC_BAL: the worker's; the game thread shares a long queue */
         if (!aq_push(AQ_TRIS, v, ntris, 0)) return false;
         if (sAqHead - __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) >= (uint32_t)sAqBalN) { aq_help(); sAqBalHelps++; }
@@ -6765,7 +6898,15 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num
 #endif
 
 #if defined(MIYOO)
-    if (queued && pipe2d_mode() == 2 && !aq_whole_now()) { /* (PD_PIPE: split by rows; whole jobs queued: whole too) */
+    if (queued && band_on() && !aq_whole_now()) { /* (PD_BANDS: to the queue, by bands) */
+        target_ready();
+        aq_epoch_begin();
+        sAqPushSplit = true;
+        const bool pushed = aq_push(AQ_SPRITES, q, num_sprites, 0);
+        sAqPushSplit = false;
+        if (!pushed) { aq_drain(); sprites_draw(q, num_sprites, gfx_soft_rect_flip, gfx_soft_2d_bilin != 0); }
+        else band_any(sBandP);
+    } else if (queued && pipe2d_mode() == 2 && !aq_whole_now()) { /* (PD_PIPE: split by rows; whole jobs queued: whole too) */
         target_ready();
         aq_epoch_begin();
         const int ym = aq_row();
