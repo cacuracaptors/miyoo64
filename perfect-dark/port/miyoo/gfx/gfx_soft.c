@@ -563,7 +563,7 @@ static void box_cache_compact(uint32_t now, uint32_t age) {
         sBoxHash[h] = (uint16_t)(i + 1);
     }
 }
-/* PD_PIPE's split 2D (and PD_OVERLAP's queued 2D): the row cache is the renderer thread's; the queue's thread
+/* PD_PIPE's queued 2D: the row cache is the renderer thread's; the queue's thread
  * builds its rows itself (the same texels: the cache only keeps them) */
 static __thread int tlNoBoxCache;
 /* box_row through the cache: the row's texels (into tmp only when the cache is off). */
@@ -3725,32 +3725,10 @@ static inline void split_relax(void) { __asm__ __volatile__("yield" ::: "memory"
 static int sPipe SAVESTATE_EXCLUDE;
 static volatile int sPipeOnline SAVESTATE_EXCLUDE, sPipeGo SAVESTATE_EXCLUDE, sPipeAck SAVESTATE_EXCLUDE;
 void gfx_soft_pipe_set(int on) { sPipe = on != 0; }
-/* PD_PIPE: the 2D calls and the frame's fills to the queue too (whole jobs: AQ_SPRITES, AQ_TJFILL, AQ_CLEARZ, as with
- * PD_OVERLAP), drawn by the game thread while the renderer goes on (the renderer's HUD and fills were ~1.5 ms a frame
- * with the game thread waiting). OFF (PD_PIPE2D=1 on): 44.7 -> 41.6 fps -- after the first 2D job every batch goes whole
- * to the game thread (sAqWhole), as PD_OVERLAP found. */
-static int sPipe2d SAVESTATE_EXCLUDE = -1;
-static inline int pipe2d_mode(void) {
-    if (!sPipe) return 0;
-    if (sPipe2d < 0) { const char *e = getenv("PD_PIPE2D"); sPipe2d = e && e[0] == '1' ? 1 : e && e[0] == '0' ? 0 : 2; }
-    return sPipe2d;
-}
-static inline bool sAqPipe2d(void) { return pipe2d_mode() == 1; } /* (whole jobs) */
-/* PD_PIPE_FILLQ=1 (tests; default off): the crack fill and the mid-frame depth clear go to the game thread as whole jobs
- * (AQ_TJFILL, AQ_CLEARZ) instead of a drain and the renderer drawing them alone (~1 ms a frame of the renderer's,
- * with the game thread idle, and the drain's wait before them); the batches after them go whole to the game thread
- * too (sAqWhole) -- the renderer runs the display list meanwhile -- until it has caught up (the queue empty: no
- * whole job left), then the split by rows again (aq_whole_now). Measured: image identical but 47.1 -> 42.1 fps in the
- * mission -- the stretches merge (1.3 a frame), the split row runs to 95% and the frame's end waits ~4.4 ms. OFF. */
-static int sFillQ SAVESTATE_EXCLUDE = -1;
-static inline bool pipe_fillq(void);
-static int pipe_fillq_on(void) { return pipe_fillq(); }
-static inline bool pipe_fillq(void) {
-    if (!sPipe) return false;
-    if (sFillQ < 0) { const char *e = getenv("PD_PIPE_FILLQ"); sFillQ = e && e[0] == '1'; }
-    return sFillQ > 0;
-}
-/* PD_PIPE's default (PD_PIPE2D unset): a 2D call split by rows as the triangles are -- the renderer draws its rows
+/* PD_PIPE: the 2D calls to the queue too, by rows like the triangles (see below); 0 without PD_PIPE. (Sending them
+ * whole to the game thread instead was slower: 44.7 -> 41.6 fps, every batch after the first 2D job went whole.) */
+static inline int pipe2d_mode(void) { return sPipe ? 2 : 0; }
+/* PD_PIPE: a 2D call split by rows as the triangles are -- the renderer draws its rows
  * above the stretch's split row now (the scissor's bottom there), the game thread the rows below from the queue (the
  * job's scissor top there): the same pixels, each row's calls in order, no whole jobs. */
 static bool sAqPushSplit SAVESTATE_EXCLUDE;
@@ -4927,19 +4905,12 @@ static volatile int sAqStopReq SAVESTATE_EXCLUDE;
 /* Sharing the batches the worker has not started (aq_help): the game thread takes their rows from sAqCutRow down, the
  * worker keeps those above for every batch before sAqCutEnd it starts after seeing the cut (help number sAqCutGen;
  * the first such batch: sAqAckIdx, acknowledged as sAqAckGen). The row is the same for every help of a stretch, so a
- * batch the worker starts late under a newer help is still cut where the game thread drew. At a drain, and with
- * PD_ASYNC_BAL whenever the queue runs long. */
+ * batch the worker starts late under a newer help is still cut where the game thread drew. At a drain. */
 static volatile int sAqCutRow SAVESTATE_EXCLUDE;
 static volatile uint32_t sAqCutEnd SAVESTATE_EXCLUDE, sAqCutGen SAVESTATE_EXCLUDE, sAqAckIdx SAVESTATE_EXCLUDE,
     sAqAckGen SAVESTATE_EXCLUDE;
 static volatile int sAqAckTri SAVESTATE_EXCLUDE; /* the batch in hand: its first triangle the cut applies to */
-/* PD_ASYNC_BAL (default 1; 0: the split row as before): every batch the worker's whole, and the game thread takes the
- * lower half of the queued batches' rows whenever PD_ASYNC_BAL_N (default 6) or more wait -- the work goes to whichever
- * core is free, frame stretch or not */
-static int sAqBal SAVESTATE_EXCLUDE = -1, sAqBalN SAVESTATE_EXCLUDE = 6;
-static uint32_t sAqBalHelps SAVESTATE_EXCLUDE;
 static volatile uint32_t sAqHelpedEnd SAVESTATE_EXCLUDE; /* the game thread drew the lower rows of every cut batch before this */
-static uint64_t sAqLogBalHelps SAVESTATE_EXCLUDE;
 static uint32_t sAqAckWaitUs SAVESTATE_EXCLUDE; /* the game thread's waits for the worker to finish the batch it was on */
 static uint64_t sAqLogAckWait SAVESTATE_EXCLUDE;
 static uint32_t sAqHelpJobs SAVESTATE_EXCLUDE;
@@ -5010,14 +4981,11 @@ static bool aq_on(void) {
     if (sAqOn < 0) {
         const char *e = getenv("PD_ASYNC"), *r = getenv("PD_ASYNC_ROW");
         sAqOn = !(e && e[0] == '0') && miyoo_worker_ready();
-        const char *bl = getenv("PD_ASYNC_BAL"), *bn = getenv("PD_ASYNC_BAL_N");
-        sAqBal = bl && bl[0] == '1';
-        if (bn && bn[0]) { sAqBalN = atoi(bn); if (sAqBalN < 2) sAqBalN = 2; if (sAqBalN > AQ_N / 2) sAqBalN = AQ_N / 2; }
         const char *hp = getenv("PD_ASYNC_HELP");
         sAqHelp = !(hp && hp[0] == '0');
         if (r && r[0]) { sAqFixed = atoi(r); if (sAqFixed < 0) sAqFixed = 0; if (sAqFixed > 100) sAqFixed = 100; }
         if (sAqFixed >= 0) for (int k = 0; k < AQ_EP; k++) sAqFrac[k] = (uint32_t)sAqFixed * 65536u / 100u;
-        port_log("gfx_soft: PD_ASYNC %s%s%s\n", sAqOn ? "on" : "off", sAqFixed >= 0 ? " (fixed split row)" : "", sAqBal > 0 ? " (PD_ASYNC_BAL)" : "");
+        port_log("gfx_soft: PD_ASYNC %s%s\n", sAqOn ? "on" : "off", sAqFixed >= 0 ? " (fixed split row)" : "");
     }
     return sAqOn > 0;
 }
@@ -5135,7 +5103,6 @@ static void aq_run(AqJob *j, int rowhi, uint32_t t) {
 static int sBandN SAVESTATE_EXCLUDE = -1, sBandP SAVESTATE_EXCLUDE = 32, sBandH SAVESTATE_EXCLUDE = 30;
 static volatile uint32_t sBandDone[BAND_MAX] SAVESTATE_EXCLUDE;
 static volatile int sBandBusy[BAND_MAX] SAVESTATE_EXCLUDE;
-static int pipe_fillq_on(void);
 static inline int band_on(void) {
     if (sBandN < 0) {
         const char *e = getenv("PD_BANDS"), *p = getenv("PD_BAND_P");
@@ -5144,7 +5111,7 @@ static inline int band_on(void) {
         if (sBandN > BAND_MAX) sBandN = BAND_MAX;
         if (p && p[0]) { sBandP = atoi(p); if (sBandP < 1) sBandP = 1; }
     }
-    return sPipe && sBandN > 1 && pipe2d_mode() == 2 && !pipe_fillq_on() ? sBandN : 0;
+    return sBandN > 1 && aq_on() ? sBandN : 0;
 }
 /* the queue starts (its first batch: sAqTail): every band from there, the bands' height from the target's */
 static void band_start(void) {
@@ -5461,10 +5428,7 @@ static bool aq_push(int type, const void *v, size_t ntris, int ylo) {
 }
 /* Draw v[0..ntris) through the queue: the worker the rows from aq_row down, this thread the rows above. False: not
  * queued (the caller draws it as before). */
-static inline bool aq_whole_now(void) {
-    if (sAqWhole && pipe_fillq() && __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) == sAqHead) sAqWhole = false; /* (caught up) */
-    return sAqWhole;
-}
+static inline bool aq_whole_now(void) { return sAqWhole; }
 static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t *away, uint32_t (*poll)(void),
                     uint64_t *tris, uint64_t *spanpx) {
     aq_epoch_begin();
@@ -5475,11 +5439,6 @@ static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t
         sAqPushSplit = false;
         if (!ok) return false;
         band_any(sBandP);
-        return true;
-    }
-    if (sAqBal > 0) { /* PD_ASYNC_BAL: the worker's; the game thread shares a long queue */
-        if (!aq_push(AQ_TRIS, v, ntris, 0)) return false;
-        if (sAqHead - __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) >= (uint32_t)sAqBalN) { aq_help(); sAqBalHelps++; }
         return true;
     }
     const int ym = aq_row();
@@ -5511,24 +5470,13 @@ static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t
     return true;
 }
 /* the frame's end: the split row moved toward the side that waited less, the log line now and then */
-/* PD_OVERLAP (2026-12-08): the frame's end leaves the queue running -- the worker finishes the frame's last rows while
- * the game thread goes on (the present thread waits for them: gfx_soft_frame_wait; the next frame's start, deferred by
- * video_miyoo.c to the frame's first renderer use, after the game's logic, stops it: aq_stop). Default off for now. */
-static int sOverlap SAVESTATE_EXCLUDE = -1;
-static bool sAqDeferred SAVESTATE_EXCLUDE;          /* the last frame's accounting waits for its rows (aq_account) */
-static uint32_t sAqFrameEnd SAVESTATE_EXCLUDE;       /* the queue's head at the last frame's end */
-int gfx_soft_overlap_on(void) {
-    if (sOverlap < 0) { const char *e = getenv("PD_OVERLAP"); sOverlap = e && e[0] == '1' && aq_on(); if (sOverlap) port_log("gfx_soft: PD_OVERLAP on\n"); }
-    return sOverlap > 0;
-}
 static void aq_account(void);
-static void aq_frame_end(bool ov) {
+static void aq_frame_end(void) {
     for (int i = 0; i < 8; i++) { sLog2dPx[i] += s2dPx[i]; s2dPx[i] = 0; }
     sLog2dUs += s2dUs; sLog2dCalls += s2dCalls; sLog2dSpr += s2dSpr; sLogFxN += sFxN; sLogFxUs += sFxUs;
     if (s2dCalls || sFxN) { sLog2dAny++; if (s2dHash == s2dPrev) sLog2dSame++; }
     s2dPrev = s2dHash; s2dHash = 2166136261u; s2dUs = s2dCalls = s2dSpr = sFxN = sFxUs = 0;
     if (sAqOn <= 0) return;
-    if (ov && sAqRunning) { sAqFrameEnd = sAqHead; sAqDeferred = true; return; } /* (PD_OVERLAP) */
     const uint32_t tl0 = port_time_us();
     aq_stop();
     tl_frame(tl0, port_time_us());
@@ -5551,7 +5499,6 @@ static void aq_account(void) {
     }
     sAqLogWait += w; sAqLogIdle += id; sAqLogJobs += sAqJobs; sAqLogDrains += sAqDrains; sAqLogSync += sAqSync;
     sAqLogHelp += sAqHelpJobs; sAqHelpJobs = 0;
-    sAqLogBalHelps += sAqBalHelps; sAqBalHelps = 0;
     sAqLogAckWait += sAqAckWaitUs; sAqAckWaitUs = 0;
     for (int c = 0; c < 4; c++) { sLogCat[c] += sCatG[c] + sCatW[c]; sCatG[c] = 0; sCatW[c] = 0; }
     for (int c = 0; c < 7; c++) { sLogTri[c] += sTriG[c] + sTriW[c]; sTriG[c] = 0; sTriW[c] = 0; }
@@ -5572,9 +5519,8 @@ static void aq_account(void) {
         port_log("ASYNC tris a frame: rejected %.0f, set up for no pixel %.0f, drawn 1-4 px %.0f, 5-16 %.0f, 17-64 %.0f, 65+ %.0f | across the split row %.0f\n",
                  sLogTri[0] * k, sLogTri[1] * k, sLogTri[2] * k, sLogTri[3] * k, sLogTri[4] * k, sLogTri[5] * k, sLogTri[6] * k);
         memset(sLogTri, 0, sizeof(sLogTri));
-        port_log("ASYNC helps: %.1f a frame in a long queue (PD_ASYNC_BAL, %d or more) | waits for the worker's batch in hand %.2f ms a frame\n",
-                 sAqLogBalHelps * k, sAqBalN, sAqLogAckWait * k / 1000.0);
-        sAqLogBalHelps = 0; sAqLogAckWait = 0;
+        port_log("ASYNC helps: waits for the worker's batch in hand %.2f ms a frame\n", sAqLogAckWait * k / 1000.0);
+        sAqLogAckWait = 0;
         port_log("ASYNC 2D a frame: sprite calls %.1f sprites %.1f processor time %.2f ms | screen effects %.1f | frames with 2D %llu, the same 2D as the frame before %llu\n",
                  sLog2dCalls * k, sLog2dSpr * k, sLog2dUs * k / 1000.0, sLogFxN * k, (unsigned long long)sLog2dAny,
                  (unsigned long long)sLog2dSame);
@@ -6890,7 +6836,7 @@ static void sprites_draw_any(const void *q, size_t n, bool rflip, bool bil2d) { 
  * becomes the deferred clear, sNatStale: the game thread's) */
 static bool aq_sprites_ok(const Vtx2D *q, size_t n) {
     extern int gfx_trace_frames;
-    if (!sAqRunning || !(gfx_soft_overlap_on() || pipe2d_mode()) || !sUnified || sDefN || sSkyPass || sPickX >= 0 || gfx_trace_frames > 0 || n == 0) return false;
+    if (!sAqRunning || !pipe2d_mode() || !sUnified || sDefN || sSkyPass || sPickX >= 0 || gfx_trace_frames > 0 || n == 0) return false;
     const bool texd = sCurShader && (sCurShader->cc.used_textures[0] || sCurShader->cc.used_textures[1]) && sTex[sBoundTex[0]].valid;
     if (!texd)
         for (size_t i = 0; i < n; i++) {
@@ -7012,18 +6958,6 @@ static void nat_ready(void) {
 static void target_ready(void) { if (sFB == sNatFB) nat_ready(); }
 /* Presented image: always the native target (composited at end_frame). */
 uint32_t *gfx_soft_get_framebuffer(int *w, int *h) { aq_drain(); if (w) *w = sNatW; if (h) *h = sNatH; return sNatFB; }
-/* PD_OVERLAP: the present thread's -- the frame as it will be once the worker has drawn the rows queued before its
- * end (gfx_soft_frame_wait, on the thread that reads it) */
-uint32_t *gfx_soft_get_framebuffer_nowait(int *w, int *h) { if (w) *w = sNatW; if (h) *h = sNatH; return sNatFB; }
-void gfx_soft_frame_wait(void) {
-#if defined(MIYOO)
-    unsigned n = 0;
-    while (sAqDeferred && (int32_t)(__atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) - sAqFrameEnd) < 0) {
-        split_relax();
-        if (++n >= 2000u) { sched_yield(); n = 0; }
-    }
-#endif
-}
 /* savestate.c, before a state is written or read: the worker idle */
 /* PD_PIPE: the game thread, until *done (the frame in flight drawn): the queue's rows whenever it runs */
 void gfx_soft_pipe_consume(volatile int *done) {
@@ -7048,7 +6982,6 @@ void gfx_savestate_quiesce(void) {
     { extern void videoPipeSync(void) __attribute__((weak)); if (videoPipeSync) videoPipeSync(); } /* (PD_PIPE) */
 #if defined(MIYOO)
     aq_stop();
-    if (sAqDeferred) { sAqDeferred = false; aq_account(); }
 #endif
 }
 
@@ -7249,9 +7182,6 @@ static void gfx_soft_start_frame_impl(void);
 static void gfx_soft_start_frame(void) { const uint32_t t = port_time_us(); gfx_soft_start_frame_impl(); sPtClrUs += port_time_us() - t; }
 static void gfx_soft_start_frame_impl(void) {
     aq_stop();
-#if defined(MIYOO)
-    if (sAqDeferred) { sAqDeferred = false; aq_account(); } /* PD_OVERLAP: the last frame's, now its rows are in */
-#endif
 #if defined(MIYOO)
     { extern void gfx_miyoo_present_fence(void); gfx_miyoo_present_fence(); } /* the last frame taken (gfx_sdl12.c sPresSrc) */
 #endif
@@ -7470,7 +7400,7 @@ static void aq_clearz(void) {
 }
 /* the crack fill (and the clear) to the worker, after the rows queued: the queue running on the one target, no
  * deferred background or sky pass */
-static bool aq_fill_ok(void) { return sAqRunning && (gfx_soft_overlap_on() || sAqPipe2d() || pipe_fillq() || band_on()) && sUnified && !sDefN && !sSkyPass; } /* (with PD_OVERLAP, or PD_PIPE) */
+static bool aq_fill_ok(void) { return sAqRunning && band_on() && sUnified && !sDefN && !sSkyPass; } /* (PD_BANDS: barriers) */
 #endif
 void gfx_soft_clear_depth_mid(void) {
     if (!gfx_soft_depth_written) return;
@@ -7495,7 +7425,7 @@ static void fill_edge_strip(void) {
     extern int gfx_pc_frame_w(void);
     
     if (!sFillEdge || gfx_pc_frame_w() != 440 || sNatW != 240 || !sNatFB) return;
-    aq_drain(); /* (PD_OVERLAP: the end of the frame no longer drains) */
+    aq_drain();
     const int w = sNatW, h = sNatH;
     int k = 0;
     for (; k <= 4; k++) { /* fully black columns at the right edge */
@@ -7525,14 +7455,7 @@ static void fill_edge_strip(void) {
 static void gfx_soft_end_frame_impl(void);
 static void gfx_soft_end_frame(void) { const uint32_t t = port_time_us(); gfx_soft_end_frame_impl(); sPtEndUs += port_time_us() - t; }
 static void gfx_soft_end_frame_impl(void) {
-#if defined(MIYOO)
-    /* PD_OVERLAP: nothing below reads the target when the frame ends on the one target, in the 2D phase, with no
-     * deferred background or sky pass left (fill_edge_strip drains for its own reads) */
-    const bool ov = gfx_soft_overlap_on() && sUnified && !sPhase3D && !sSkyPass && !sDefN && !sNatStale;
-#else
-    const bool ov = false;
-#endif
-    if (!ov) def_resolve_all();
+    def_resolve_all();
     if (sDefRest > 0) sDefRest--;
     else if (sDefMarkPx && sDefDrawPx * 4u > sDefMarkPx * 3u) sDefRest = DEF_REST;
     sDefMarkPx = sDefDrawPx = 0;
@@ -7546,7 +7469,7 @@ static void gfx_soft_end_frame_impl(void) {
     select_target(false); /* leave native current for present/menu/dumps */
     fill_edge_strip();
 #if defined(MIYOO)
-    aq_frame_end(ov); /* PD_ASYNC: its worker loop ends with the frame (PD_OVERLAP: later), the split row moves */
+    aq_frame_end(); /* PD_ASYNC: its worker loop ends with the frame, the split row moves */
     if (split_ok() && !sAqRunning) split_stop(); /* the second core sleeps until the next frame's first big triangle */
 #endif
 }

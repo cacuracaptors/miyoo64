@@ -726,8 +726,6 @@ static int present_thread(void *arg) {
         sPresentPending = 0;
         sPresentBusy = 1;
         if (!sPresentDirect) {
-            extern void gfx_soft_frame_wait(void);
-            if (sPresSrc) gfx_soft_frame_wait(); /* PD_OVERLAP: the worker's last rows of the renderer's frame */
             const uint32_t tb = port_time_us();
             blit_stage_to_screen();
             gPdPresBlitUs += port_time_us() - tb; /* (the PERF block's GFXT line) */
@@ -748,11 +746,7 @@ static int present_thread(void *arg) {
  * convert this one. Present is one frame behind the render at most. */
 static void present(void) {
     int rw = 0, rh = 0;
-    /* (PD_OVERLAP: the frame may still have rows on the worker -- the present thread waits for them before the
-     * doubling; the copy below waits here) */
-    extern uint32_t *gfx_soft_get_framebuffer_nowait(int *w, int *h);
-    extern void gfx_soft_frame_wait(void);
-    uint32_t *fb = gfx_soft_get_framebuffer_nowait(&rw, &rh);
+    uint32_t *fb = gfx_soft_get_framebuffer(&rw, &rh);
     if (!fb || rw <= 0 || rh <= 0) return;
     { /* the game thread only copies the frame out (~0.3 ms); the scale and the flip run on the
        * present thread, on the Mini's second core */
@@ -772,7 +766,6 @@ static void present(void) {
             sPresSrc = fb; /* doubled from where the renderer drew it (see sPresSrc) */
         } else {
             sPresSrc = NULL;
-            gfx_soft_frame_wait();
             for (int y = 0; y < rh; y++) memcpy(sStage32 + y * rw, fb + y * fw, (size_t)rw * 4);
         }
         sStageW = rw; sStageH = rh;
