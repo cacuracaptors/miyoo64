@@ -4870,10 +4870,20 @@ static SoftVtx sAqVtx[AQ_VTX] SAVESTATE_EXCLUDE;
 static uint32_t sAqHead SAVESTATE_EXCLUDE, sAqVHead SAVESTATE_EXCLUDE;            /* the game thread's */
 static volatile uint32_t sAqTail SAVESTATE_EXCLUDE, sAqVTail SAVESTATE_EXCLUDE;   /* the worker's */
 static volatile int sAqStopReq SAVESTATE_EXCLUDE;
-/* A drain with batches the worker has not started: the game thread takes their rows from sAqCut down (the worker keeps
- * the rows above, from the first batch it starts after seeing the cut: sAqAck - 1) instead of waiting for all of them. */
-static volatile int sAqCut SAVESTATE_EXCLUDE;
-static volatile uint32_t sAqAck SAVESTATE_EXCLUDE;
+/* Sharing the batches the worker has not started (aq_help): the game thread takes their rows from sAqCutRow down, the
+ * worker keeps those above for every batch before sAqCutEnd it starts after seeing the cut (help number sAqCutGen;
+ * the first such batch: sAqAckIdx, acknowledged as sAqAckGen). The row is the same for every help of a stretch, so a
+ * batch the worker starts late under a newer help is still cut where the game thread drew. At a drain, and with
+ * PD_ASYNC_BAL whenever the queue runs long. */
+static volatile int sAqCutRow SAVESTATE_EXCLUDE;
+static volatile uint32_t sAqCutEnd SAVESTATE_EXCLUDE, sAqCutGen SAVESTATE_EXCLUDE, sAqAckIdx SAVESTATE_EXCLUDE,
+    sAqAckGen SAVESTATE_EXCLUDE;
+/* PD_ASYNC_BAL (default 1; 0: the split row as before): every batch the worker's whole, and the game thread takes the
+ * lower half of the queued batches' rows whenever PD_ASYNC_BAL_N (default 6) or more wait -- the work goes to whichever
+ * core is free, frame stretch or not */
+static int sAqBal SAVESTATE_EXCLUDE = -1, sAqBalN SAVESTATE_EXCLUDE = 6;
+static uint32_t sAqBalHelps SAVESTATE_EXCLUDE;
+static uint64_t sAqLogBalHelps SAVESTATE_EXCLUDE;
 static uint32_t sAqHelpJobs SAVESTATE_EXCLUDE;
 /* the log's pixels by kind of draw (both threads): 3D opaque, 3D blended with the depth test, 3D blended without it,
  * the 2D phase's triangles (not its sprites) -- which kind a transparency shortcut would have to win on */
@@ -4942,11 +4952,14 @@ static bool aq_on(void) {
     if (sAqOn < 0) {
         const char *e = getenv("PD_ASYNC"), *r = getenv("PD_ASYNC_ROW");
         sAqOn = !(e && e[0] == '0') && miyoo_worker_ready();
+        const char *bl = getenv("PD_ASYNC_BAL"), *bn = getenv("PD_ASYNC_BAL_N");
+        sAqBal = bl && bl[0] == '1';
+        if (bn && bn[0]) { sAqBalN = atoi(bn); if (sAqBalN < 2) sAqBalN = 2; if (sAqBalN > AQ_N / 2) sAqBalN = AQ_N / 2; }
         const char *hp = getenv("PD_ASYNC_HELP");
         sAqHelp = !(hp && hp[0] == '0');
         if (r && r[0]) { sAqFixed = atoi(r); if (sAqFixed < 0) sAqFixed = 0; if (sAqFixed > 100) sAqFixed = 100; }
         if (sAqFixed >= 0) for (int k = 0; k < AQ_EP; k++) sAqFrac[k] = (uint32_t)sAqFixed * 65536u / 100u;
-        port_log("gfx_soft: PD_ASYNC %s%s\n", sAqOn ? "on" : "off", sAqFixed >= 0 ? " (fixed split row)" : "");
+        port_log("gfx_soft: PD_ASYNC %s%s%s\n", sAqOn ? "on" : "off", sAqFixed >= 0 ? " (fixed split row)" : "", sAqBal > 0 ? " (PD_ASYNC_BAL)" : "");
     }
     return sAqOn > 0;
 }
@@ -4996,17 +5009,29 @@ static void aq_worker(void *unused) {
                 idle = false;
             }
             AqJob *const j = &sAq[t % AQ_N];
-            const int cut = __atomic_load_n(&sAqCut, __ATOMIC_ACQUIRE);
-            if (cut && !__atomic_load_n(&sAqAck, __ATOMIC_ACQUIRE)) __atomic_store_n(&sAqAck, t + 1, __ATOMIC_RELEASE);
-            aq_run(j, cut ? cut : 0x7fffffff);
+            /* the end first, then the help number (stored in the other order: a new end comes with its number) */
+            const uint32_t ce = __atomic_load_n(&sAqCutEnd, __ATOMIC_ACQUIRE);
+            const uint32_t g = __atomic_load_n(&sAqCutGen, __ATOMIC_ACQUIRE);
+            int rowhi = 0x7fffffff;
+            if ((int32_t)(t - ce) < 0) {
+                rowhi = __atomic_load_n(&sAqCutRow, __ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&sAqAckGen, __ATOMIC_ACQUIRE) != g) {
+                    __atomic_store_n(&sAqAckIdx, t, __ATOMIC_RELAXED);
+                    __atomic_store_n(&sAqAckGen, g, __ATOMIC_RELEASE);
+                }
+            }
+            aq_run(j, rowhi);
             t++;
             __atomic_store_n(&sAqVTail, j->vend, __ATOMIC_RELEASE);
             __atomic_store_n(&sAqTail, t, __ATOMIC_RELEASE);
             continue;
         }
         if (__atomic_load_n(&sAqStopReq, __ATOMIC_ACQUIRE)) break;
-        if (__atomic_load_n(&sAqCut, __ATOMIC_ACQUIRE) && !__atomic_load_n(&sAqAck, __ATOMIC_ACQUIRE))
-            __atomic_store_n(&sAqAck, t + 1, __ATOMIC_RELEASE); /* (nothing left to share) */
+        {   const uint32_t g = __atomic_load_n(&sAqCutGen, __ATOMIC_ACQUIRE); /* (nothing left: acknowledged at t) */
+            if (__atomic_load_n(&sAqAckGen, __ATOMIC_ACQUIRE) != g) {
+                __atomic_store_n(&sAqAckIdx, t, __ATOMIC_RELAXED);
+                __atomic_store_n(&sAqAckGen, g, __ATOMIC_RELEASE);
+            } }
         if (!idle) { idle = true; idle0 = port_time_us(); ep0 = __atomic_load_n(&sAqEpoch, __ATOMIC_ACQUIRE); n = 0; }
         split_relax();
         /* the present thread shares this core: past a long wait, let it in now and then */
@@ -5014,45 +5039,49 @@ static void aq_worker(void *unused) {
     }
     (void)idle; /* (a wait the stop ends: outside any stretch) */
 }
+/* the game thread: the rows from m down of the queued batches the worker has not started (two or more of them, all
+ * row-split triangle batches of the same split) -- see sAqCutRow */
+static void aq_help(void) {
+    const uint32_t tail0 = __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE), end = sAqHead;
+    if (end - tail0 < 2 || !sAqHelp) return;
+    const AqJob *const jt = &sAq[tail0 % AQ_N];
+    for (uint32_t t = tail0; t != end; t++) {
+        const AqJob *const j = &sAq[t % AQ_N];
+        if (j->type != AQ_TRIS || j->whole || j->ylo != jt->ylo || j->h != jt->h) return;
+    }
+    const int m = jt->ylo + (jt->h - jt->ylo) / 2;
+    if (m <= jt->ylo + 8) return;
+    __atomic_store_n(&sAqCutRow, m, __ATOMIC_RELEASE);
+    const uint32_t g = __atomic_add_fetch(&sAqCutGen, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&sAqCutEnd, end, __ATOMIC_RELEASE); /* (after the number: see aq_worker) */
+    while (__atomic_load_n(&sAqAckGen, __ATOMIC_ACQUIRE) != g) split_relax();
+    const uint32_t a = __atomic_load_n(&sAqAckIdx, __ATOMIC_RELAXED);
+    for (uint32_t t = a; (int32_t)(t - end) < 0; t++) { /* their rows from m down, in order */
+        AqJob *const j = &sAq[t % AQ_N];
+        SplitJob sj = j->sj;
+        tlRv = &j->rv; tlRx = &j->rx; tlSplit = &sj; tlRowLo = m;
+        for (int i = 0; i < j->ntris; i++) {
+            const uint32_t k = (j->v0 + (uint32_t)i * 3u) % AQ_VTX;
+            const int px = raster_tri(&sAqVtx[k], &sAqVtx[k + 1], &sAqVtx[k + 2], true);
+            if (px > 0) sCatG[j->cat] += (uint32_t)px;
+            sTriG[tri_bucket(px)]++;
+        }
+        tlRowLo = 0; tlSplit = NULL; tlRv = &gRv; tlRx = &gRx;
+        sAqHelpJobs++;
+    }
+}
 /* the game thread: until the worker has drawn every queued batch */
 static void aq_drain_at(int line) {
     if (sAqInEpoch) { sAqInEpoch = false; __atomic_add_fetch(&sAqEpoch, 1, __ATOMIC_ACQ_REL); }
     if (!sAqRunning || __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) == sAqHead) { sAqWhole = false; return; }
     const uint32_t t0 = port_time_us();
     unsigned n = 0;
-    /* two or more batches left: share the rows of those the worker has not started */
-    const uint32_t tail0 = __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE);
-    bool helpable = sAqHead - tail0 >= 2 && sAqHelp;
-    for (uint32_t t = tail0; helpable && t != sAqHead; t++)
-        helpable = sAq[t % AQ_N].type == AQ_TRIS && !sAq[t % AQ_N].whole; /* (row shares of row-split batches only) */
-    if (helpable) {
-        const AqJob *const jt = &sAq[tail0 % AQ_N];
-        const int m = jt->ylo + (jt->h - jt->ylo) / 2;
-        if (m > jt->ylo + 8) {
-            __atomic_store_n(&sAqAck, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&sAqCut, m, __ATOMIC_RELEASE);
-            uint32_t a;
-            while ((a = __atomic_load_n(&sAqAck, __ATOMIC_ACQUIRE)) == 0) split_relax();
-            for (uint32_t t = a - 1; t != sAqHead; t++) { /* their rows from m down, in order */
-                AqJob *const j = &sAq[t % AQ_N];
-                SplitJob sj = j->sj;
-                tlRv = &j->rv; tlRx = &j->rx; tlSplit = &sj; tlRowLo = m;
-                for (int i = 0; i < j->ntris; i++) {
-                    const uint32_t k = (j->v0 + (uint32_t)i * 3u) % AQ_VTX;
-                    const int px = raster_tri(&sAqVtx[k], &sAqVtx[k + 1], &sAqVtx[k + 2], true);
-                    if (px > 0) sCatG[j->cat] += (uint32_t)px;
-                }
-                tlRowLo = 0; tlSplit = NULL; tlRv = &gRv; tlRx = &gRx;
-                sAqHelpJobs++;
-            }
-        }
-    }
+    aq_help(); /* two or more batches left: their rows shared */
     while (__atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) != sAqHead) {
         split_relax();
         if (++n >= 200000u) { sched_yield(); n = 0; }
     }
-    __atomic_store_n(&sAqCut, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&sAqAck, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&sAqCutEnd, sAqHead, __ATOMIC_RELEASE); /* (no batch left before it) */
     sAqWhole = false;
     const uint32_t w = port_time_us() - t0;
     if (sAqEp >= 0) sAqWaitEp[sAqEp] += w;
@@ -5143,6 +5172,11 @@ static bool aq_draw(const SoftVtx *v, size_t ntris, uint32_t *pollwork, uint32_t
                     uint64_t *tris, uint64_t *spanpx) {
     aq_epoch_begin();
     if (sAqWhole) return aq_push(AQ_TRIS, v, ntris, 0); /* (every row the worker's: see sAqWhole) */
+    if (sAqBal > 0) { /* PD_ASYNC_BAL: the worker's; the game thread shares a long queue */
+        if (!aq_push(AQ_TRIS, v, ntris, 0)) return false;
+        if (sAqHead - __atomic_load_n(&sAqTail, __ATOMIC_ACQUIRE) >= (uint32_t)sAqBalN) { aq_help(); sAqBalHelps++; }
+        return true;
+    }
     const int ym = aq_row();
     float y0 = v[0].y, y1 = v[0].y;
     bool nan = false;
@@ -5210,6 +5244,7 @@ static void aq_account(void) {
     }
     sAqLogWait += w; sAqLogIdle += id; sAqLogJobs += sAqJobs; sAqLogDrains += sAqDrains; sAqLogSync += sAqSync;
     sAqLogHelp += sAqHelpJobs; sAqHelpJobs = 0;
+    sAqLogBalHelps += sAqBalHelps; sAqBalHelps = 0;
     for (int c = 0; c < 4; c++) { sLogCat[c] += sCatG[c] + sCatW[c]; sCatG[c] = 0; sCatW[c] = 0; }
     for (int c = 0; c < 7; c++) { sLogTri[c] += sTriG[c] + sTriW[c]; sTriG[c] = 0; sTriW[c] = 0; }
     sAqLogFrac += sAqFrac[0]; sAqLogFull += sAqFullUs; sAqLogEps += (uint64_t)(sAqEp + 1); sAqLogFrames++;
@@ -5229,6 +5264,8 @@ static void aq_account(void) {
         port_log("ASYNC tris a frame: rejected %.0f, set up for no pixel %.0f, drawn 1-4 px %.0f, 5-16 %.0f, 17-64 %.0f, 65+ %.0f | across the split row %.0f\n",
                  sLogTri[0] * k, sLogTri[1] * k, sLogTri[2] * k, sLogTri[3] * k, sLogTri[4] * k, sLogTri[5] * k, sLogTri[6] * k);
         memset(sLogTri, 0, sizeof(sLogTri));
+        if (sAqBal > 0) port_log("ASYNC bal: helps %.1f a frame (queue of %d or more)\n", sAqLogBalHelps * k, sAqBalN);
+        sAqLogBalHelps = 0;
         port_log("ASYNC 2D a frame: sprite calls %.1f sprites %.1f processor time %.2f ms | screen effects %.1f | frames with 2D %llu, the same 2D as the frame before %llu\n",
                  sLog2dCalls * k, sLog2dSpr * k, sLog2dUs * k / 1000.0, sLogFxN * k, (unsigned long long)sLog2dAny,
                  (unsigned long long)sLog2dSame);
