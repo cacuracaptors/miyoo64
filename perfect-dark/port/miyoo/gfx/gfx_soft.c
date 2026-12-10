@@ -3722,6 +3722,15 @@ static inline void split_relax(void) { __asm__ __volatile__("yield" ::: "memory"
 static int sPipe SAVESTATE_EXCLUDE;
 static volatile int sPipeOnline SAVESTATE_EXCLUDE, sPipeGo SAVESTATE_EXCLUDE, sPipeAck SAVESTATE_EXCLUDE;
 void gfx_soft_pipe_set(int on) { sPipe = on != 0; }
+/* PD_PIPE: the 2D calls and the frame's fills to the queue too (whole jobs: AQ_SPRITES, AQ_TJFILL, AQ_CLEARZ, as with
+ * PD_OVERLAP), drawn by the game thread while the renderer goes on (the renderer's HUD and fills were ~1.5 ms a frame
+ * with the game thread waiting). PD_PIPE2D=0: drawn by the renderer as before. */
+static int sPipe2d SAVESTATE_EXCLUDE = -1;
+static inline bool sAqPipe2d(void) {
+    if (!sPipe) return false;
+    if (sPipe2d < 0) { const char *e = getenv("PD_PIPE2D"); sPipe2d = !(e && e[0] == '0'); }
+    return sPipe2d > 0;
+}
 static inline bool split_ok(void) { return miyoo_worker_ready() && !sPipe; }
 static inline int poll_ld(void) { return __atomic_load_n(&sPollState, __ATOMIC_ACQUIRE); }
 static inline bool poll_cas(int from, int to) {
@@ -6670,7 +6679,7 @@ static void sprites_draw_any(const void *q, size_t n, bool rflip, bool bil2d) { 
  * becomes the deferred clear, sNatStale: the game thread's) */
 static bool aq_sprites_ok(const Vtx2D *q, size_t n) {
     extern int gfx_trace_frames;
-    if (!sAqRunning || !gfx_soft_overlap_on() || !sUnified || sDefN || sSkyPass || sPickX >= 0 || gfx_trace_frames > 0 || n == 0) return false;
+    if (!sAqRunning || !(gfx_soft_overlap_on() || sAqPipe2d()) || !sUnified || sDefN || sSkyPass || sPickX >= 0 || gfx_trace_frames > 0 || n == 0) return false;
     const bool texd = sCurShader && (sCurShader->cc.used_textures[0] || sCurShader->cc.used_textures[1]) && sTex[sBoundTex[0]].valid;
     if (!texd)
         for (size_t i = 0; i < n; i++) {
@@ -7228,7 +7237,7 @@ static void aq_clearz(void) {
 }
 /* the crack fill (and the clear) to the worker, after the rows queued: the queue running on the one target, no
  * deferred background or sky pass */
-static bool aq_fill_ok(void) { return sAqRunning && gfx_soft_overlap_on() && sUnified && !sDefN && !sSkyPass; } /* (with PD_OVERLAP only) */
+static bool aq_fill_ok(void) { return sAqRunning && (gfx_soft_overlap_on() || sAqPipe2d()) && sUnified && !sDefN && !sSkyPass; } /* (with PD_OVERLAP, or PD_PIPE) */
 #endif
 void gfx_soft_clear_depth_mid(void) {
     if (!gfx_soft_depth_written) return;
