@@ -9,6 +9,10 @@
 #include <string.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#include <unistd.h>
 
 #ifndef _LANGUAGE_C
 #define _LANGUAGE_C
@@ -5980,8 +5984,72 @@ void gfx_race_check(int phase) {
     }
     if (phase && sRaceOver) { port_log("RACE regions over the table: %d\n", sRaceOver); sRaceOver = 0; }
 }
+/* PD_RACECHK=2: who writes them -- between the two checks the regions' pages are read-only; a write there stops in
+ * race_segv, which logs the writer (pc, lr) when the address is in a region, lets the page be written again and
+ * returns (later writes to that page pass unseen: one writer a page a frame). Other faults go to the handler before. */
+#define RACE_PG 256
+static uintptr_t sRacePg[RACE_PG] SAVESTATE_EXCLUDE;
+static volatile int sRacePgN SAVESTATE_EXCLUDE;
+static struct sigaction sRaceOld SAVESTATE_EXCLUDE;
+static void race_segv(int sig, siginfo_t *si, void *ctx) {
+    const uintptr_t a = (uintptr_t)si->si_addr, pg = a & ~(uintptr_t)4095;
+    for (int i = 0; i < sRacePgN; i++) {
+        if (sRacePg[i] != pg) continue;
+        const ucontext_t *uc = (const ucontext_t *)ctx;
+        for (int k = 0; k < sRaceN; k++) {
+            const struct RaceReg *r = &sRaceReg[k];
+            if (a >= (uintptr_t)r->p && a < (uintptr_t)r->p + r->len) {
+                char b[160];
+                const int n = snprintf(b, sizeof(b), "RACEW write %p (region %p len %u kind %u) pc %08lx lr %08lx\n", (void *)a, r->p,
+                                       (unsigned)r->len, (unsigned)r->kind, (unsigned long)uc->uc_mcontext.arm_pc, (unsigned long)uc->uc_mcontext.arm_lr);
+                if (n > 0) { ssize_t w = write(2, b, (size_t)n); (void)w; }
+                break;
+            }
+        }
+        mprotect((void *)pg, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+        sRacePg[i] = 0;
+        return;
+    }
+    if (sRaceOld.sa_flags & SA_SIGINFO) { if (sRaceOld.sa_sigaction) { sRaceOld.sa_sigaction(sig, si, ctx); return; } }
+    else if (sRaceOld.sa_handler != SIG_DFL && sRaceOld.sa_handler != SIG_IGN) { sRaceOld.sa_handler(sig); return; }
+    signal(SIGSEGV, SIG_DFL);
+    raise(SIGSEGV);
+}
+void gfx_race_protect(int on) {
+    if (sRace != 2) return;
+    static int installed;
+    if (!installed) {
+        struct sigaction sa; memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = race_segv; sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+        sigaction(SIGSEGV, &sa, &sRaceOld);
+        installed = 1;
+    }
+    if (!on) {
+        for (int i = 0; i < sRacePgN; i++) if (sRacePg[i]) mprotect((void *)sRacePg[i], 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+        sRacePgN = 0;
+        return;
+    }
+    int n = 0;
+    for (int k = 0; k < sRaceN && n < RACE_PG; k++) {
+        const struct RaceReg *r = &sRaceReg[k];
+        if (r->kind != 1 && r->kind != 3 && r->kind != 0) continue; /* (vertices, colours, movemem: the suspects) */
+        {   /* not the display list and vertex buffers (gfxmemory.c: two, the next frame writes the other) */
+            extern uint8_t *g_GfxBuffers[], *g_VtxBuffers[];
+            const uintptr_t q = (uintptr_t)r->p;
+            if (q >= (uintptr_t)g_GfxBuffers[0] && q < (uintptr_t)g_GfxBuffers[2]) continue;
+            if (q >= (uintptr_t)g_VtxBuffers[0] && q < (uintptr_t)g_VtxBuffers[2]) continue;
+        }
+        for (uintptr_t pg = (uintptr_t)r->p & ~(uintptr_t)4095; pg < (uintptr_t)r->p + r->len && n < RACE_PG; pg += 4096) {
+            int dup = 0;
+            for (int i = 0; i < n; i++) if (sRacePg[i] == pg) { dup = 1; break; }
+            if (!dup) sRacePg[n++] = pg;
+        }
+    }
+    sRacePgN = n;
+    for (int i = 0; i < n; i++) mprotect((void *)sRacePg[i], 4096, PROT_READ);
+}
 static void race_frame_begin(void) {
-    if (sRace < 0) { const char *e = getenv("PD_RACECHK"); sRace = e && e[0] == '1'; }
+    if (sRace < 0) { const char *e = getenv("PD_RACECHK"); sRace = e && e[0] == '1' ? 1 : e && e[0] == '2' ? 2 : 0; }
     sRaceN = 0;
 }
 

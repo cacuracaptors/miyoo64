@@ -616,7 +616,7 @@ void mainTick(void)
 				static s32 atRender = -1;
 				if (atRender < 0) { const char *e = getenv("PD_PIPE_AT"); atRender = !(e && e[0] == 'f'); }
 				if (atRender) { extern void videoPipeSync(void); videoPipeSync(); }
-				{ extern void gfx_race_check(int phase); gfx_race_check(0); } /* PD_RACECHK */
+				{ extern void gfx_race_check(int phase), gfx_race_protect(int on); gfx_race_check(0); gfx_race_protect(1); } /* PD_RACECHK */
 			}
 #endif
 			gdl = lvRender(gdl);
