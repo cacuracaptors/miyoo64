@@ -1556,7 +1556,7 @@ static inline __attribute__((always_inline)) void own_row(const OwnTri *t, float
 }
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-/* GE_OWNVEC (2026-12-30, cacuracaptors, MIT; default 1): own_px's ends of a row, the first four pixels from each side
+/* PD_OWNVEC (2026-12-30, cacuracaptors, MIT; default 1): own_px's ends of a row, the first four pixels from each side
  * tested together: the same expressions on the same values, one move to the core a row instead of one or two a pixel
  * and edge (the A7 waits for the VFP at each). An end further in goes on pixel by pixel. */
 static int sOwnVec SAVESTATE_EXCLUDE = -1;
@@ -4611,7 +4611,7 @@ static inline __attribute__((always_inline)) void nr_row(const HotTri *h, const 
 #else
     const int amin = h->amin, blim = 255; (void)amin; (void)blim;
 #endif
-    const int zbi = kind >= 2 ? h->zbias : 0; /* decals (GE_ROWMORE) */
+    const int zbi = kind >= 2 ? h->zbias : 0; /* decals (PD_ROWMORE) */
     const int32_t zdq = h->zdq;
     const SoftTex *const tex = h->tex;
     float32x2_t rw = vdup_n_f32(0.0f), uva = rw;
@@ -4797,7 +4797,7 @@ NR_FN(nr_cutl_b, 2, 0, false, true, true, false)
 NR_FN(nr_vkcutl, 3, 1, false, true, true, false)
 NR_FN(nr_vka_b0, 3, 0, false, false, false, false)
 NR_FN2(nr_vk_n, 1, 0, false, true, true, false, true) /* ROWNP2 (Mega Man 64) */
-/* GE_ROWMORE (2026-12-30, cacuracaptors, MIT; default 1): what Perfect Dark's scenes drew with the general rows, counted
+/* PD_ROWMORE (2026-12-30, cacuracaptors, MIT; default 1): what Perfect Dark's scenes drew with the general rows, counted
  * by PD_PATHS -- a light term with a perspective shade and the RDP's level pick (the Villa's most used), textures of any
  * size (their level 0 spans; the smaller levels as before), and decals. The same operations: the same pixels. */
 NR_FN(nr_vkp_l, 1, 2, true, true, true, false)
@@ -5826,7 +5826,7 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
     if (sOwnFast < 0) { const char *e = getenv(HH_ENV("OWNFAST")); sOwnFast = e && e[0] == '1'; } /* off since the t10 Bench (0.25 ms slower on) */
     const bool ownfast = sOwnFast > 0; /* GE_OWNFAST: own_row */
 #if defined(HH_CM_NEON)
-    if (sOwnVec < 0) { const char *e = getenv(HH_ENV("OWNVEC")); sOwnVec = !(e && e[0] == '0'); } /* GE_OWNVEC: own_row4 */
+    if (sOwnVec < 0) { const char *e = getenv(HH_ENV("OWNVEC")); sOwnVec = !(e && e[0] == '0'); } /* PD_OWNVEC: own_row4 */
 #endif
     if (own) {
         const float s = area > 0.0f ? 1.0f : -1.0f;
