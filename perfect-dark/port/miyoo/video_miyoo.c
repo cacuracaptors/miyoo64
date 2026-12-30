@@ -108,6 +108,7 @@ static s32 sPipeN SAVESTATE_EXCLUDE, sPipeJobN SAVESTATE_EXCLUDE;
 static volatile u64 sPipeRenderUs SAVESTATE_EXCLUDE;
 static u64 sPipeWaitUs SAVESTATE_EXCLUDE;
 static __thread s32 tlRenderer; /* on the renderer's thread */
+static s32 sPipeNatW SAVESTATE_EXCLUDE, sPipeNatH SAVESTATE_EXCLUDE, sPipeJobW SAVESTATE_EXCLUDE, sPipeJobH SAVESTATE_EXCLUDE; /* the frame's own size, as its list was submitted */
 /* Video.Pipeline (pd.ini, and "Pipelined Rendering" on the game's Video page; default 0): the picture shows one frame
  * later for a faster frame. PD_PIPE=0/1 in launch.sh wins over it. Switched between two frames. The setting too stays out
  * of the states: a state saved with it on may be loaded with it off. */
@@ -191,6 +192,7 @@ void videoStartFrame(void)
 void videoSubmitCommands(Gfx *cmds)
 {
 	if (initDone && sPipe > 0) {
+		sPipeNatW = nativeW; sPipeNatH = nativeH; /* (the next frame's logic may change them while this one is drawn) */
 		if (sPipeN < PIPE_LISTS) sPipeCmds[sPipeN++] = cmds;
 		else sysLogPrintf(LOG_WARNING, "video: PD_PIPE: more than %d display lists in a frame, one dropped", PIPE_LISTS);
 		return;
@@ -211,7 +213,7 @@ void videoEndFrame(void)
 		extern void gfx_soft_thread_save(void);
 		extern void miyoo_worker_run(void (*fn)(void *), void *arg);
 		videoPipeSync(); /* the frame in flight */
-		sPipeJobN = sPipeN;
+		sPipeJobN = sPipeN; sPipeJobW = sPipeNatW; sPipeJobH = sPipeNatH;
 		for (s32 i = 0; i < sPipeN; i++) sPipeJob[i] = sPipeCmds[i];
 		sPipeN = 0;
 		gfx_soft_thread_save();
@@ -290,12 +292,12 @@ void videoEndFrame(void)
 			 * batches, the game thread's time after its own rows, the second core's time without a batch */
 			static u32 last[3];
 			const u32 now3[3] = { gPortProfFrame[PROF_R3D], gPortProfFrame[PROF_R2D], gPortProfFrame[PROF_TEX] };
-			extern unsigned gfx_soft_pq_idle, gfx_soft_pq_n, gfx_soft_pq_wait, gfx_soft_pq_starve, gfx_soft_pq_strip, gfx_soft_pq_row, gfx_soft_pq_cmds, gfx_soft_pq_gave;
-			sysLogPrintf(LOG_NOTE, "DRAW 3d %.2f 2d %.2f tex %.2f ms | queue %.2f batches %.0f wait %.2f (idle %.2f) starve %.2f ms gave %.1f",
+			extern unsigned gfx_soft_pipe_idle, gfx_soft_pq_idle, gfx_soft_pq_n, gfx_soft_pq_wait, gfx_soft_pq_starve, gfx_soft_pq_strip, gfx_soft_pq_row, gfx_soft_pq_cmds, gfx_soft_pq_gave;
+			sysLogPrintf(LOG_NOTE, "DRAW 3d %.2f 2d %.2f tex %.2f ms | queue %.2f batches %.0f wait %.2f (idle %.2f) starve %.2f ms gave %.1f | help idle %.2f ms",
 				(u32)(now3[0] - last[0]) / 60000.0, (u32)(now3[1] - last[1]) / 60000.0, (u32)(now3[2] - last[2]) / 60000.0,
-				gfx_soft_pq_n / 60.0, gfx_soft_pq_cmds / 60.0, gfx_soft_pq_wait / 60000.0, gfx_soft_pq_idle / 60000.0, gfx_soft_pq_starve / 60000.0, gfx_soft_pq_gave / 60.0);
+				gfx_soft_pq_n / 60.0, gfx_soft_pq_cmds / 60.0, gfx_soft_pq_wait / 60000.0, gfx_soft_pq_idle / 60000.0, gfx_soft_pq_starve / 60000.0, gfx_soft_pq_gave / 60.0, gfx_soft_pipe_idle / 60000.0);
 			for (s32 i = 0; i < 3; ++i) last[i] = now3[i];
-			gfx_soft_pq_idle = gfx_soft_pq_n = gfx_soft_pq_wait = gfx_soft_pq_starve = gfx_soft_pq_strip = gfx_soft_pq_gave = gfx_soft_pq_row = gfx_soft_pq_cmds = 0;
+			gfx_soft_pipe_idle = gfx_soft_pq_idle = gfx_soft_pq_n = gfx_soft_pq_wait = gfx_soft_pq_starve = gfx_soft_pq_strip = gfx_soft_pq_gave = gfx_soft_pq_row = gfx_soft_pq_cmds = 0;
 		}
 		perfN = 0;
 		perfRenderUs = perfMaxRenderUs = perfIntervalUs = perfMaxIntervalUs = 0;
@@ -347,8 +349,8 @@ void videoUpdateNativeResolution(s32 w, s32 h)
 	nativeH = h;
 }
 
-s32 videoGetNativeWidth(void) { return nativeW; }
-s32 videoGetNativeHeight(void) { return nativeH; }
+s32 videoGetNativeWidth(void) { return tlRenderer ? sPipeJobW : nativeW; }
+s32 videoGetNativeHeight(void) { return tlRenderer ? sPipeJobH : nativeH; }
 s32 videoGetWidth(void) { return 640; }
 s32 videoGetHeight(void) { return 480; }
 /* The game scales its projection by this; the panel is 4:3 like the N64's TV. */

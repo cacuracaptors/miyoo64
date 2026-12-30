@@ -10044,25 +10044,33 @@ static void pq_drain(void) {
 #endif
 #if defined(HH_PQ)
 /* PD_PIPE: the game thread, until *done (the frame in flight drawn): the renderer's second core */
+unsigned gfx_soft_pipe_idle SAVESTATE_EXCLUDE; /* its time there with nothing to do (the DRAW line) */
 void gfx_soft_pipe_help(volatile int *done) {
     unsigned n = 0;
+    uint32_t t0 = port_time_us();
     __atomic_store_n(&sPipeOnline, 1, __ATOMIC_RELEASE);
     for (;;) {
         const bool end = __atomic_load_n(done, __ATOMIC_ACQUIRE) != 0; /* read first: nothing is asked for after it */
         const int g = __atomic_load_n(&sPipeGo, __ATOMIC_ACQUIRE);
         int open = 1;
-        if (g != sPipeAck) { sPipeFn(NULL); __atomic_store_n(&sPipeAck, g, __ATOMIC_RELEASE); n = 0; continue; }
+        if (g != sPipeAck) {
+            gfx_soft_pipe_idle += port_time_us() - t0;
+            sPipeFn(NULL); __atomic_store_n(&sPipeAck, g, __ATOMIC_RELEASE);
+            n = 0; t0 = port_time_us(); continue;
+        }
         if (__atomic_load_n(&sPipeJoin, __ATOMIC_RELAXED) == 1 &&
             __atomic_compare_exchange_n(&sPipeJoin, &open, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            gfx_soft_pipe_idle += port_time_us() - t0;
             pq_worker((void *)1);
             __atomic_store_n(&sPipeJoin, 3, __ATOMIC_RELEASE);
-            n = 0;
+            n = 0; t0 = port_time_us();
             continue;
         }
         if (end) break;
-        split_relax();
+        split_relax(); /* (the pause between two of the renderer's calls) */
         if ((++n & 1023u) == 0) sched_yield();
     }
+    gfx_soft_pipe_idle += port_time_us() - t0;
     __atomic_store_n(&sPipeOnline, 0, __ATOMIC_RELEASE);
 }
 /* PD_PIPE: what the frames hand on is each thread's own (RTL); it goes along when a frame moves to the other thread.
