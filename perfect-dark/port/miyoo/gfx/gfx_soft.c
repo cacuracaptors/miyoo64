@@ -5736,6 +5736,26 @@ static int split_row(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *v2, fl
 }
 #endif
 
+#if defined(HH_PQ) && defined(HH_ROWS)
+/* TRIPLAN (default 1): small triangles. A picture has ~900 triangles of a few rows, about seven to a batch of the queue,
+ * and raster_tri_body worked out ~1,000 instructions of set-up for each: the switches, the texture's sizes and filter, which
+ * row function... all the same for the whole batch. Here the first triangle of a kind in a batch leaves what it chose (the
+ * row function and its struct), and the next ones of that kind work out only their own values, four at a time: the box, the
+ * three edges, and the gradients once a row has a pixel. The same operations in the same order: the same picture. What a
+ * triangle decides by itself and the plan does not cover goes to raster_tri_body. After the DraStic work of
+ * cacuracaptors (small polygons, 2026-12). TRIPLAN=2: without the prefetches; 0: off. */
+typedef struct {
+    HotTri ht; QRow qr; NrFn nr; Qr8Fn q8;
+    int32x2_t lo, hi;                     /* the clip box without the thread's rows */
+    bool tex, vk, pshade, flat, nrflat, ztest, mip;
+} TriPlan;
+#define PLAN_KINDS 8
+#define PLAN_KEY(flat, vk, a255) ((flat) | (vk) << 1 | ((flat) && (a255)) << 2)
+static __thread TriPlan tlPlan[PLAN_KINDS];
+static __thread uint8_t tlPlanHas;        /* the kinds of this batch that have one */
+static __thread bool tlPlanMake;          /* raster_tri_body may leave one */
+static int sTriPlan SAVESTATE_EXCLUDE = -1;
+#endif
 static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *v2, bool use_z) {
 #if defined(MIYOO)
     /* raster_tri's GE_CVGALPHA choices, this thread's (tlAlphaOff, tlCvgMixed): read once, the body uses these */
@@ -6308,6 +6328,19 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
     if ((rowq || srow || (qrow && sRowQ > 0)) && sRowE > 0 && !eskip && (ek0 || w0dx == 0.0f) && (ek1 || w1dx == 0.0f) && (ek2 || w2dx == 0.0f) && maxx - minx < 1024) { /* ROWE */
         const Qr8Fn q8 = srow ? srow8_t[(sUseAlpha ? 4 : 0) + (ztest ? 2 : 0) + (flat ? 1 : 0)] :
                          qrow || (leanrow && hotvk) ? qrow8_pick(&qr, qrow, &ht, nrflat, ztest, rowz) : NULL; /* QROW8 */
+#if defined(HH_PQ)
+        if (tlPlanMake && (nr || q8) && !(qrow && vk) && !own && ztest == rowz && !tlAlphaOff && !tlCvgMixed && (!tex_edge || a_tex) &&
+            (!tex || persp) && !gfx_soft_magbilin && sPaths <= 0) { /* TRIPLAN */
+            const int key = PLAN_KEY(flat, vk, v0->a == 255);
+            TriPlan *const p = &tlPlan[key];
+            p->ht = ht; p->qr = qr; p->q8 = q8; p->nr = q8 ? NULL : nr;
+            p->lo = (int32x2_t){ imax(imax(sScX0, vpx0), 0), imax(imax(sScY0, vpy0), 0) };
+            p->hi = (int32x2_t){ imin(imin(sScX1, vpx1), sW), imin(imin(sScY1, vpy1), sH) };
+            p->tex = tex != NULL; p->vk = vk; p->pshade = pshade; p->flat = flat; p->ztest = ztest; p->mip = mip;
+            p->nrflat = srow || qrow ? flat : nrflat;
+            tlPlanHas |= (uint8_t)(1u << key);
+        }
+#endif
         const float32x4_t EC = { e0c, e1c, e2c, 0.0f }, EX = { e0x, e1x, e2x, 0.0f }, EY = { e0y, e1y, e2y, 0.0f };
         const float32x4_t INV = vdupq_n_f32(inv_area), WDX = { w0dx, w1dx, w2dx, 0.0f };
         /* a flat edge (d_i = 0) and the fourth lane: a left edge whose first pixel is 0 */
@@ -6914,6 +6947,192 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
     if (__builtin_expect(sPaths > 0, 0)) path_note(path, yend > y0 ? (uint32_t)(yend - y0) : 0u, tri_px);
     return (int)tri_px;
 }
+#if defined(HH_PQ) && defined(HH_ROWS)
+/* one row's ends the exact way (raster_tri_body's TRI_ROW_ENDS without owned edges); false: no pixel */
+static __attribute__((noinline)) bool plan_row(const float *ec, const float *ex, const float *ey, const float *wd, float inv, int minx, int maxx, int y, int *pxs, int *pxe) {
+    const float py = y + 0.5f;
+    float b[3];
+    int xs = minx, xe = maxx;
+    for (int i = 0; i < 3; i++) {
+        const float B = b[i] = (ec[i] - (py - ey[i]) * ex[i]) * inv, D = wd[i];
+        if (D > 0.0f) {
+            if (B < 0.0f) { float q = -B / D - 1e-5f; if (q > 1e6f) q = 1e6f; const int a = minx + iceilf(q); if (a > xs) xs = a; }
+        } else if (D < 0.0f) {
+            float q = -B / D + 1e-5f; if (q > 1e6f) q = 1e6f;
+            const int a = minx + 1 + ifloorf(q); if (a < xe) xe = a;
+        } else if (B < 0.0f) return false;
+    }
+    for (; xs < xe; xs++) {
+        const float o = (float)(xs - minx);
+        if (b[0] + o * wd[0] >= 0 && b[1] + o * wd[1] >= 0 && b[2] + o * wd[2] >= 0) { *pxs = xs; *pxe = xe; return true; }
+    }
+    return false;
+}
+/* the four bytes at p (r, g, b, a) as floats { b, g, r, a } */
+static inline __attribute__((always_inline)) float32x4_t plan_col(const uint8_t *p) {
+    const uint8x8_t v = vreinterpret_u8_u32(vld1_dup_u32((const uint32_t *)(const void *)p));
+    const uint8x8_t o = vtbl1_u8(v, (uint8x8_t){ 2, 1, 0, 3, 2, 1, 0, 3 });
+    return vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(o))));
+}
+/* a triangle by its batch's plan (TRIPLAN): its pixels, or -2 = raster_tri_body's, nothing drawn */
+static int raster_tri_plan(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *v2) {
+    uint32_t c0, c1, c2, k0, k1, k2;
+    memcpy(&c0, &v0->r, 4); memcpy(&c1, &v1->r, 4); memcpy(&c2, &v2->r, 4);
+    memcpy(&k0, &v0->kr, 4); memcpy(&k1, &v1->kr, 4); memcpy(&k2, &v2->kr, 4);
+    const bool flat = c0 == c1 && c1 == c2, anyk = (k0 | k1 | k2) != 0;
+    unsigned key = PLAN_KEY(flat, anyk, c0 >> 24 == 255u);
+    if (!(tlPlanHas & 1u << key)) {
+        if (!anyk) return -2;
+        key = PLAN_KEY(flat, 0, c0 >> 24 == 255u); /* an untextured draw has no K */
+        if (!(tlPlanHas & 1u << key) || tlPlan[key].tex) return -2;
+    }
+    TriPlan *const p = &tlPlan[key];
+    const float32x4_t V0 = vld1q_f32(&v0->x), V1 = vld1q_f32(&v1->x), V2 = vld1q_f32(&v2->x); /* x, y, z, 1/w */
+    const float area = edge(v0, v1, v2->x, v2->y);
+    if (area == 0.0f) return -1;
+    if (!(area > 1e-3f || area < -1e-3f)) return -2;
+    const float32x4_t MN = vminq_f32(vminq_f32(V0, V1), V2), MX = vmaxq_f32(vmaxq_f32(V0, V1), V2);
+    const int32x2_t ci = vcvt_s32_f32(vget_low_f32(MX));
+    const int32x2_t cc = vsub_s32(ci, vreinterpret_s32_u32(vcgt_f32(vget_low_f32(MX), vcvt_f32_s32(ci)))); /* iceilf */
+    const int32x2_t lo = vmax_s32(vcvt_s32_f32(vget_low_f32(MN)), p->lo), hi = vmin_s32(cc, p->hi);
+    const int minx = vget_lane_s32(lo, 0), maxx = vget_lane_s32(hi, 0);
+    const int miny = imax(vget_lane_s32(lo, 1), tlRowLo), maxy = imin(vget_lane_s32(hi, 1), tlRowHi);
+    if (minx >= maxx || miny >= maxy) return -1;
+    if (maxx - minx >= 1024) return -2;
+    const int sw = sW;
+    const bool pre = sTriPlan == 1;
+    if (pre) __builtin_prefetch((p->q8 ? p->qr.zb : p->ht.zb) + miny * sw + minx);
+    const float inv = 1.0f / area;
+    /* the edges (v1,v2) (v2,v0) (v0,v1); the fourth lane: a flat edge that holds everywhere */
+    const float32x4x2_t t0 = vtrnq_f32(V1, V2), t1 = vtrnq_f32(V0, V0);            /* x1 x2 z1 z2 | y1 y2 w1 w2 */
+    const float32x4_t AX = vcombine_f32(vget_low_f32(t0.val[0]), vget_low_f32(t1.val[0])); /* x1 x2 x0 x0 */
+    const float32x4_t AY = vcombine_f32(vget_low_f32(t0.val[1]), vget_low_f32(t1.val[1])); /* y1 y2 y0 y0 */
+    const float32x4_t BX0 = vextq_f32(AX, AX, 1), BY0 = vextq_f32(AY, AY, 1);     /* x2 x0 x0 x1 */
+    const float32x4_t BX = vcombine_f32(vget_low_f32(BX0), vdup_lane_f32(vget_low_f32(AX), 0)); /* x2 x0 x1 x1 */
+    const float32x4_t BY = vcombine_f32(vget_low_f32(BY0), vdup_lane_f32(vget_low_f32(AY), 0));
+    const uint32x4_t L3 = { ~0u, ~0u, ~0u, 0u };
+#define PLAN_3(v) vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(v), L3))
+    const float32x4_t EX = PLAN_3(vsubq_f32(BX, AX)), DY = PLAN_3(vsubq_f32(BY, AY)), EY = AY;
+#undef PLAN_3
+    const float32x4_t WDX = vmulq_n_f32(DY, inv);
+    const float32x4_t EC = vmulq_f32(vsubq_f32(vdupq_n_f32(minx + 0.5f), AX), DY);
+    const float32x4_t INV = vdupq_n_f32(inv), ZERO = vdupq_n_f32(0.0f);
+    const uint32x4_t neg = vcltq_f32(WDX, ZERO), pos = vcgtq_f32(WDX, ZERO), LM = vmvnq_u32(neg);
+    /* -1 / w by two steps: ~2 units of the last place, far inside the test for a crossing near a pixel's edge below */
+    float32x4_t R = vrecpeq_f32(WDX);
+    R = vmulq_f32(R, vrecpsq_f32(WDX, R)); R = vmulq_f32(R, vrecpsq_f32(WDX, R));
+    const float32x4_t NRD = vnegq_f32(vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(R), vorrq_u32(neg, pos))));
+    const float32x4_t BIAS = vbslq_f32(neg, vdupq_n_f32(1e-5f), vbslq_f32(pos, vdupq_n_f32(-1e-5f), vdupq_n_f32(-0.5f)));
+    const int32x4_t NW = vdupq_n_s32(minx - maxx);
+    float32x4_t p0 = ZERO, p1 = ZERO, p2 = ZERO, q0 = ZERO, q1 = ZERO, q2 = ZERO, kk0 = ZERO, kk1 = ZERO, kk2 = ZERO;
+    uint8_t hid[ROWZ_SPANS];
+    int zmiss = ROWZ_MISS;
+    float zdx = 0.0f; int32_t zdq = 0; int zbias = 0; const uint16_t *zb = NULL;
+    const bool vk = p->vk, rowz = p->ztest;
+    const NrFn nr = p->nr; const Qr8Fn q8 = p->q8;
+    HotTri *const ht = &p->ht; QRow *const qr = &p->qr;
+    bool ready = false;
+    uint32_t tri_px = 0;
+    float32x4_t PY = vdupq_n_f32((float)miny + 0.5f);
+    for (int y = miny; y < maxy; y++, PY = vaddq_f32(PY, vdupq_n_f32(1.0f))) { /* raster_tri_body's ROWE loop */
+        const float32x4_t B = vmulq_f32(vmlsq_f32(EC, vsubq_f32(PY, EY), EX), INV);
+        const int32x4_t F = vcvtq_n_s32_f32(vmlaq_f32(BIAS, B, NRD), 16);
+        const uint32x4_t near = vcltq_u32(vandq_u32(vreinterpretq_u32_s32(vaddq_s32(F, vdupq_n_s32(64))), vdupq_n_u32(0xFFFF)), vdupq_n_u32(128));
+        const int32x4_t A = vaddq_s32(vshrq_n_s32(F, 16), vdupq_n_s32(1));
+        const int32x4_t L = vandq_s32(A, vreinterpretq_s32_u32(LM));
+        const int32x4_t Rr = vbslq_s32(LM, NW, vmaxq_s32(vnegq_s32(A), NW));
+        const int32x2_t E = vpmax_s32(vpmax_s32(vget_low_s32(L), vget_high_s32(L)), vpmax_s32(vget_low_s32(Rr), vget_high_s32(Rr)));
+        float32x4_t W = vmlaq_lane_f32(B, WDX, vcvt_f32_s32(E), 0);
+        const uint32x4_t bad = vorrq_u32(near, vcltq_f32(W, ZERO));
+        const uint32x2_t bad2 = vorr_u32(vget_low_u32(bad), vget_high_u32(bad));
+        const int64_t e = vget_lane_s64(vreinterpret_s64_s32(E), 0);
+        int xs = minx + (int32_t)e, xe = minx - (int32_t)(e >> 32);
+        if (vget_lane_u32(vpmax_u32(bad2, bad2), 0)) {
+            float ec[4], ex[4], ey[4], wd[4];
+            vst1q_f32(ec, EC); vst1q_f32(ex, EX); vst1q_f32(ey, EY); vst1q_f32(wd, WDX);
+            if (!plan_row(ec, ex, ey, wd, inv, minx, maxx, y, &xs, &xe)) continue;
+            W = vmlaq_n_f32(B, WDX, (float)(xs - minx));
+        } else if (xs >= xe) continue;
+        if (!ready) { /* the first row with a pixel: the values that change over the triangle */
+            const float32x2_t wl = vget_low_f32(WDX), wh = vget_high_f32(WDX);
+#define PLAN_GRAD(a) vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(a##0, wl, 0), a##1, wl, 1), a##2, wh, 0)
+            const float32x2_t w0 = vget_high_f32(V0), w1 = vget_high_f32(V1), w2 = vget_high_f32(V2); /* z, 1/w */
+            const float zn = vgetq_lane_f32(MN, 2), zx = vgetq_lane_f32(MX, 2);
+            if (rowz && !(zn > -0.5f && zx < 1.5f && maxx - minx <= PERSP_SPAN * ROWZ_SPANS)) return -2;
+            if (p->tex) {
+                if (!(vgetq_lane_f32(MN, 3) > 0.0f)) return -2; /* not in perspective */
+                p0 = vcombine_f32(vmul_lane_f32(vld1_f32(&v0->u), w0, 1), vrev64_f32(w0));
+                p1 = vcombine_f32(vmul_lane_f32(vld1_f32(&v1->u), w1, 1), vrev64_f32(w1));
+                p2 = vcombine_f32(vmul_lane_f32(vld1_f32(&v2->u), w2, 1), vrev64_f32(w2));
+            } else {
+                p0 = vsetq_lane_f32(vget_lane_f32(w0, 0), ZERO, 3); p1 = vsetq_lane_f32(vget_lane_f32(w1, 0), ZERO, 3); p2 = vsetq_lane_f32(vget_lane_f32(w2, 0), ZERO, 3);
+            }
+            const float32x4_t dp = PLAN_GRAD(p);
+            zdx = vgetq_lane_f32(dp, 3); zdq = span_zdq(zdx);
+            if (rowz && !(zdx > -0.25f && zdx < 0.25f)) return -2;
+            float32x4_t dc = ZERO, dk = ZERO;
+            int32x4_t dkq = vdupq_n_s32(0);
+            q0 = plan_col(&v0->r);
+            if (!flat) {
+                q1 = plan_col(&v1->r); q2 = plan_col(&v2->r);
+                if (p->pshade) { q0 = vmulq_lane_f32(q0, w0, 1); q1 = vmulq_lane_f32(q1, w1, 1); q2 = vmulq_lane_f32(q2, w2, 1); }
+                dc = PLAN_GRAD(q);
+            }
+            if (vk) {
+                kk0 = plan_col(&v0->kr); kk1 = plan_col(&v1->kr); kk2 = plan_col(&v2->kr);
+                if (p->pshade) { kk0 = vmulq_lane_f32(kk0, w0, 1); kk1 = vmulq_lane_f32(kk1, w1, 1); kk2 = vmulq_lane_f32(kk2, w2, 1); }
+                dk = PLAN_GRAD(kk);
+                if (flat) {
+                    const uint32x4_t z = vceqq_f32(dk, ZERO);
+                    const uint32x2_t z2 = vand_u32(vget_low_u32(z), vget_high_u32(z));
+                    if ((vget_lane_u32(vpmin_u32(z2, z2), 0) != 0) != p->nrflat) return -2;
+                }
+                dkq = vcvtq_s32_f32(vmulq_f32(dk, vdupq_n_f32(65536.0f)));
+            }
+            const int32x4_t dcq = vcvtq_s32_f32(vmulq_f32(dc, vdupq_n_f32(65536.0f)));
+            if (q8) {
+                qr->dp = dp; qr->dc = dc; qr->dacc = dcq; qr->zdq = zdq; qr->nclear = 0;
+                if (vk) { qr->dk = dk; qr->dkacc = dkq; } else qr->dkacc = dcq;
+                zb = qr->zb;
+            } else {
+                ht->dp = dp; ht->dc = dc; ht->nda = dcq; ht->zdq = zdq; ht->zdx = zdx;
+                if (vk) { ht->dk = dk; ht->ndk = dkq; }
+                if (p->mip) {
+                    const float32x4_t WDY = vmulq_f32(vnegq_f32(EX), INV);
+                    const float32x2_t yl = vget_low_f32(WDY), yh = vget_high_f32(WDY);
+                    const float32x4_t dy = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(p0, yl, 0), p1, yl, 1), p2, yh, 0);
+                    ht->nuvdy = vget_low_f32(dy);
+                    ht->nswdy = vcombine_f32(vdup_lane_f32(vget_high_f32(dy), 0), vget_high_f32(ht->nswdy));
+                }
+                zb = ht->zb;
+            }
+            zbias = q8 ? 0 : ht->zbias;
+            ready = true;
+#undef PLAN_GRAD
+        }
+        if (sDefOp != DEF_OP_NONE && def_row(y, xs, xe)) continue;
+        tri_px += (uint32_t)(xe - xs);
+        const float32x2_t Wl = vget_low_f32(W), Wh = vget_high_f32(W);
+#define PLAN_AT(a) vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(a##0, Wl, 0), a##1, Wl, 1), a##2, Wh, 0)
+        const float32x4_t P = PLAN_AT(p);
+        if (rowz) {
+            const uint8_t *hd = kNoneHid;
+            if (zmiss > 0) {
+                const uint32_t hr = row_hidden(zb + y * sw + xs, xe - xs, vgetq_lane_f32(P, 3), zdx, zdq, zbias, hid);
+                if (hr & 0xFFFFu) { zmiss = ROWZ_MISS; continue; }
+                if (hr) { zmiss = ROWZ_MISS; hd = hid; } else zmiss--;
+            }
+            if (q8) qr->hid = hd; else ht->hid = hd;
+        }
+        const float32x4_t C = flat ? q0 : PLAN_AT(q);
+        const float32x4_t K = vk ? PLAN_AT(kk) : C;
+        if (q8) q8(qr, y, xs, xe - xs, P, C, K);
+        else nr(ht, y * sw + xs, xe - xs, P, C, K);
+#undef PLAN_AT
+    }
+    return (int)tri_px;
+}
+#endif
 
 #if defined(MIYOO)
 /* Batch shares (the second core, past single big triangles): a batch's triangles drawn by both threads at once, the
@@ -9961,6 +10180,9 @@ static bool pq_ready_in(bool is3d) {
     if (sPqOn < 0) {
         const char *e = getenv("GE_PQ"), *h = getenv("GE_HALFSKY"), *o = getenv("GE_SPLIT");
         { const char *a = getenv("GE_PQASK"); sPqAskOn = !(a && a[0] == '0'); }
+#if defined(HH_ROWS)
+        { const char *a = getenv(HH_ENV("TRIPLAN")); sTriPlan = a ? atoi(a) : 1; }
+#endif
         sPqOn = !(e && e[0] == '0') && !(h && h[0] > '0') && !(o && strcmp(o, "old") == 0) && !getenv("GE_PICK") && !getenv("GE_PXCENSUS");
         if (sPqOn) {
             sPqCmd = (PqCmd *)malloc(PQ_CMDS * sizeof(PqCmd)); sPqVtx = (SoftVtx *)malloc(PQ_VTX * sizeof(SoftVtx));
@@ -9979,6 +10201,7 @@ static void pq_state(const PqCmd *c) {
 }
 /* batch i from its triangle k0 on (k0 > 0: the rest of one the other core began, its marks and backgrounds done);
  * share: its rows may be given away between two triangles */
+unsigned gfx_soft_plan_n[2][2] SAVESTATE_EXCLUDE; /* each core's triangles, and those by TRIPLAN (the DRAW line reads and clears them) */
 static void pq_batch(int i, int k0, bool share) {
     const PqCmd *const c = &sPqCmd[i];
     const SoftVtx *v = &sPqVtx[c->v0 + k0 * 3];
@@ -10006,6 +10229,11 @@ static void pq_batch(int i, int k0, bool share) {
     if (cover) sDefOp = DEF_OP_COVER;
     if (k0 == 0) tj_mark_batch(v, (size_t)n, 0);
     if (sDepthTest && sDepthMask) gfx_soft_depth_written = true;
+#if defined(HH_ROWS)
+    const bool plan = sTriPlan > 0 && n - k0 > 1;
+    unsigned nt = 0, np = 0;
+    tlPlanHas = 0; tlPlanMake = plan;
+#endif
     float lo = (float)tlRowLo - 1.0f;
     const float hi = (float)tlRowHi + 1.0f;
     for (int k = k0; k < n; k++, v += 3) {
@@ -10014,11 +10242,26 @@ static void pq_batch(int i, int k0, bool share) {
             lo = (float)tlRowLo - 1.0f;
         }
         if ((v[0].y < lo && v[1].y < lo && v[2].y < lo) || (v[0].y > hi && v[1].y > hi && v[2].y > hi)) continue;
+#if defined(HH_ROWS)
+        int px = -2;
+        nt++;
+        if (plan && tlPlanHas) {
+            if (sTriPlan == 1) { __builtin_prefetch((const char *)v + 256); __builtin_prefetch((const char *)v + 320); }
+            px = raster_tri_plan(&v[0], &v[1], &v[2]);
+            np += px != -2;
+        }
+        if (px == -2) px = raster_tri(&v[0], &v[1], &v[2], true);
+#else
         const int px = raster_tri(&v[0], &v[1], &v[2], true);
+#endif
         if (px > 0) tlPqPx += (uint32_t)px;
         if (tlPq == 1 && (sPollWork += (uint32_t)(px > 0 ? px : 0) + 64u) >= 8192u && hh_rsp_poll != NULL) { sPollWork = 0; sPqAway += hh_rsp_poll(); }
     }
     sDefOp = DEF_OP_NONE; sTexOverride = NULL;
+#if defined(HH_ROWS)
+    tlPlanMake = false;
+    gfx_soft_plan_n[me][0] += nt; gfx_soft_plan_n[me][1] += np;
+#endif
 }
 static void pq_band_begin(int lo, int hi) {
     sFB = sPqT.fb; sZB = sPqT.zb; sW = sPqT.w; sH = sPqT.h;
