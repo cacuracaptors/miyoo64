@@ -10284,9 +10284,17 @@ static void pq_batch(int i, int k0, bool share) {
     float lo = (float)tlRowLo - 1.0f;
     const float hi = (float)tlRowHi + 1.0f;
     for (int k = k0; k < n; k++, v += 3) {
-        if (share && k > k0 && __atomic_load_n(&sPqAsk[me], __ATOMIC_RELAXED) == 1 && pq_give(i, k)) {
-            pq_state(c); sDefOp = DEF_OP_NONE; /* (the backgrounds are resolved: nothing left to cover) */
-            lo = (float)tlRowLo - 1.0f;
+        if (share && k > k0 && __atomic_load_n(&sPqAsk[me], __ATOMIC_RELAXED) == 1) {
+#if defined(HH_ROWS)
+            tlPlanMake = false; /* the backgrounds it draws are not this batch: no plan from them */
+#endif
+            if (pq_give(i, k)) {
+                pq_state(c); sDefOp = DEF_OP_NONE; /* (the backgrounds are resolved: nothing left to cover) */
+                lo = (float)tlRowLo - 1.0f;
+            }
+#if defined(HH_ROWS)
+            tlPlanMake = plan;
+#endif
         }
         if ((v[0].y < lo && v[1].y < lo && v[2].y < lo) || (v[0].y > hi && v[1].y > hi && v[2].y > hi)) continue;
 #if defined(HH_ROWS)
