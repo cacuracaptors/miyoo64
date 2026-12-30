@@ -1555,6 +1555,38 @@ static inline __attribute__((always_inline)) void own_row(const OwnTri *t, float
     *pxs = xs; *pxe = xe;
 }
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+/* GE_OWNVEC (2026-12-30, cacuracaptors, MIT; default 1): own_px's ends of a row, the first four pixels from each side
+ * tested together: the same expressions on the same values, one move to the core a row instead of one or two a pixel
+ * and edge (the A7 waits for the VFP at each). An end further in goes on pixel by pixel. */
+static int sOwnVec SAVESTATE_EXCLUDE = -1;
+static inline __attribute__((always_inline)) void own_row4(const OwnTri *t, float py, int *pxs, int *pxe) {
+    static const float kL[4] = { 0.0f, 1.0f, 2.0f, 3.0f }, kR[4] = { 0.0f, -1.0f, -2.0f, -3.0f };
+    int xs = *pxs, xe = *pxe;
+    if (xs >= xe) return;
+    const float32x4_t xl = vaddq_f32(vdupq_n_f32((float)xs + 0.5f), vld1q_f32(kL)), xr = vaddq_f32(vdupq_n_f32((float)(xe - 1) + 0.5f), vld1q_f32(kR));
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    uint32x4_t ml = vdupq_n_u32(~0u), mr = ml;
+    for (int i = 0; i < 3; i++) {
+        const OwnEdge *const o = &t->e[i];
+        const float32x4_t opx = vld1q_dup_f32(&o->px), oey = vld1q_dup_f32(&o->ey), osg = vld1q_dup_f32(&o->sg);
+        const float32x4_t rb = vmulq_f32(vsubq_f32(vdupq_n_f32(py), vld1q_dup_f32(&o->py)), vld1q_dup_f32(&o->ex));
+        const float32x4_t el = vsubq_f32(vmulq_f32(vsubq_f32(xl, opx), oey), rb), er = vsubq_f32(vmulq_f32(vsubq_f32(xr, opx), oey), rb);
+        uint32x4_t kl = vcgtq_f32(vmulq_f32(el, osg), zero), kr = vcgtq_f32(vmulq_f32(er, osg), zero);
+        if (o->tie) { kl = vorrq_u32(kl, vceqq_f32(el, zero)); kr = vorrq_u32(kr, vceqq_f32(er, zero)); }
+        ml = vandq_u32(ml, kl); mr = vandq_u32(mr, kr);
+    }
+    const uint32x2_t m = vreinterpret_u32_u8(vmovn_u16(vcombine_u16(vmovn_u32(ml), vmovn_u32(mr))));
+    const uint64_t b = vget_lane_u64(vreinterpret_u64_u32(m), 0);
+    const uint32_t bl = (uint32_t)b, br = (uint32_t)(b >> 32);
+    if (bl) xs += __builtin_ctz(bl) >> 3;
+    else { xs += 4; while (xs < xe && !own_px(t, xs, py)) xs++; }
+    if (xs >= xe) { *pxs = *pxe = xe; return; }
+    if (br) xe -= __builtin_ctz(br) >> 3;
+    else { xe -= 4; while (xe > xs && !own_px(t, xe - 1, py)) xe--; }
+    *pxs = xs; *pxe = xe > xs ? xe : xs;
+}
+#endif
 /* Span rasterizer. Per row: solve the three half-plane constraints for an
  * x-interval (no per-pixel inside tests), then walk the span with
  * incrementally stepped z / shade / (u/w, v/w, 1/w). Perspective division
@@ -4543,7 +4575,7 @@ static const float kNrN[PERSP_SPAN + 1] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
         for (int i = -s; i < 0; i++, uv = vadd_s32(uv, duv), zq += zdq, acc = flat ? acc : vaddq_s32(acc, dacc), \
                                      kacc = vk && !flat ? vaddq_s32(kacc, dkacc) : kacc) {              \
             const int uz = zt ? clamp16_sh8(zq) : 0;                                                    \
-            if (zt && uz > ze[i]) continue;                                                             \
+            if (zt && uz > ze[i] + zbi) continue;                                                       \
             const int32x2_t uc = (CL) ? vmin_s32(vmax_s32(uv, clo), chi) : uv;                          \
             uint16x4_t T, M;                                                                            \
             TEXEL                                                                                       \
@@ -4579,6 +4611,7 @@ static inline __attribute__((always_inline)) void nr_row(const HotTri *h, const 
 #else
     const int amin = h->amin, blim = 255; (void)amin; (void)blim;
 #endif
+    const int zbi = kind >= 2 ? h->zbias : 0; /* decals (GE_ROWMORE) */
     const int32_t zdq = h->zdq;
     const SoftTex *const tex = h->tex;
     float32x2_t rw = vdup_n_f32(0.0f), uva = rw;
@@ -4608,7 +4641,7 @@ static inline __attribute__((always_inline)) void nr_row(const HotTri *h, const 
         const uint8_t *q8 = (const uint8_t *)h->texpx, *q8b = q8;
         const int tws = h->tw;
         int mu = np2 ? tws - 1 : h->tmask_u, mv = np2 ? h->th - 1 : h->tmask_v;
-        bool bil = true, tri = false;
+        bool bil = true, tri = false, lower = false; /* lower: a smaller level of a texture of any size, not here */
         uint32_t mf = 0;
         float32x4_t wh = h->nwh;
         if (nl) { /* mip_pick_lean's */
@@ -4631,8 +4664,9 @@ static inline __attribute__((always_inline)) void nr_row(const HotTri *h, const 
                 else f_ = (f_ - 64u) * 2u;
             }
             q8 = (const uint8_t *)tex->lev[t1_];
-            mu = h->tmu_l0 >> t1_; mv = h->tmv_l0 >> t1_;
+            if (!np2) { mu = h->tmu_l0 >> t1_; mv = h->tmv_l0 >> t1_; }
             tri = t2_ != t1_ && f_ != 0u && t1_ < sMipFar;
+            lower = np2 && (tri || t1_ != 0);
             if (tri) { q8b = (const uint8_t *)tex->lev[t1_ + 1]; mf = f_; }
             bil = t1_ < sMipFar || tri; /* biased by half a texel, both */
             wh = vmulq_lane_f32(wh, vld1_dup_f32(&kNrInv[t1_]), 0);
@@ -4649,9 +4683,10 @@ static inline __attribute__((always_inline)) void nr_row(const HotTri *h, const 
             if (!tl && fr >= 192u) { lvl++; fr = 0; }
             tri = tl ? fr > 0u : fr > 64u;
             q8 = (const uint8_t *)tex->lev[lvl];
-            mu = h->tmu_l0 >> lvl; mv = h->tmv_l0 >> lvl;
+            if (!np2) { mu = h->tmu_l0 >> lvl; mv = h->tmv_l0 >> lvl; }
             if (tri) { q8b = (const uint8_t *)tex->lev[lvl + 1]; mf = tl ? fr : (fr - 64u) * 2u; }
             bil = lvl == 0 && !tri;
+            lower = np2 && !bil;
             wh = vmulq_lane_f32(wh, vld1_dup_f32(&kNrInv[lvl]), 0);
         }
         const float32x4_t F = vmulq_f32(vcombine_f32(uva, duvf), wh);
@@ -4680,7 +4715,7 @@ static inline __attribute__((always_inline)) void nr_row(const HotTri *h, const 
             clo = vand_s32(vreinterpret_s32_u32(h->nrep), vdup_n_s32(INT32_MIN));
             chi = vbsl_s32(h->nrep, vdup_n_s32(INT32_MAX), bil ? top : vsub_s32(top, vdup_n_s32(1)));
         }
-        if (vget_lane_u32(vpmin_u32(in2, in2), 0) == 0 || (tri && mu == 0) || (np2 && round) || out) {
+        if (vget_lane_u32(vpmin_u32(in2, in2), 0) == 0 || (tri && mu == 0) || (np2 && round) || out || lower) {
             ((HotTri *)h)->hid = NULL;
             const int ix_ = (int)(fe - h->fbuf);
             if (kind == 1 || kind == 3) hot_row_vk_lean_q(h, ix_, 0, s, P, C, K);
@@ -4762,14 +4797,27 @@ NR_FN(nr_cutl_b, 2, 0, false, true, true, false)
 NR_FN(nr_vkcutl, 3, 1, false, true, true, false)
 NR_FN(nr_vka_b0, 3, 0, false, false, false, false)
 NR_FN2(nr_vk_n, 1, 0, false, true, true, false, true) /* ROWNP2 (Mega Man 64) */
+/* GE_ROWMORE (2026-12-30, cacuracaptors, MIT; default 1): what Perfect Dark's scenes drew with the general rows, counted
+ * by PD_PATHS -- a light term with a perspective shade and the RDP's level pick (the Villa's most used), textures of any
+ * size (their level 0 spans; the smaller levels as before), and decals. The same operations: the same pixels. */
+NR_FN(nr_vkp_l, 1, 2, true, true, true, false)
+NR_FN(nr_vkf_l, 1, 2, false, true, true, true)
+NR_FN(nr_cm_b, 0, 0, true, true, true, false)
+NR_FN2(nr_cm_n, 0, 0, true, true, true, false, true)
+NR_FN2(nr_cm_nl, 0, 2, true, true, true, false, true)
+NR_FN2(nr_vkp_nl, 1, 2, true, true, true, false, true)
+NR_FN2(nr_vkf_nl, 1, 2, false, true, true, true, true)
+NR_FN2(nr_cutf_nl, 2, 2, false, true, true, true, true)
 #undef NR_FN
 #undef NR_FN2
 /* the triangle's row function, or NULL (the general ones); sets the HotTri fields only nr_row reads */
 static NrFn nr_pick(HotTri *h, int kind, bool flat, bool rowz) {
     if (sRowFast < 0) { const char *e = getenv(HH_ENV("ROWFAST")); sRowFast = !(e && e[0] == '0'); }
     if (sRowNp2 < 0) { const char *e = getenv(HH_ENV("ROWNP2")); sRowNp2 = !(e && e[0] == '0'); }
-    const bool np2 = h->tmu_l0 < 0 || h->tmv_l0 < 0;
-    if (sRowFast <= 0 || !h->persp || h->t16 || !h->bilin_l0 || h->zbias || !h->bilpair || sBilSpan <= 0 || (np2 && (sRowNp2 <= 0 || h->mip)) ||
+    static int sMore SAVESTATE_EXCLUDE = -1;
+    if (sMore < 0) { const char *e = getenv(HH_ENV("ROWMORE")); sMore = !(e && e[0] == '0'); }
+    const bool np2 = h->tmu_l0 < 0 || h->tmv_l0 < 0, more = sMore > 0;
+    if (sRowFast <= 0 || !h->persp || h->t16 || !h->bilin_l0 || (h->zbias && !(more && kind >= 2)) || !h->bilpair || sBilSpan <= 0 || (np2 && (sRowNp2 <= 0 || (h->mip && !more))) ||
         h->tw_l0 != h->tex->w || h->th_l0 != h->tex->h || h->ztest != rowz || (kind && h->texa) || sSpanVec <= 0 ||
         (h->ws != WRAP_REPEAT && h->ws != WRAP_CLAMP) || (h->wt != WRAP_REPEAT && h->wt != WRAP_CLAMP) || (h->ztest && gfx_soft_zoutint == 0))
         return NULL;
@@ -4779,7 +4827,15 @@ static NrFn nr_pick(HotTri *h, int kind, bool flat, bool rowz) {
     const int m = !h->mip ? 0 : h->nlod ? 2 : 1;
     if (m == 2 && ((sMipLod != 1 && sMipLod != 2) || !h->tbilpair || sTbilSpan <= 0)) return NULL;
     if (kind < 2 && zt && !h->dmask) return NULL;
-    if (np2) f = kind == 1 && zt && !psh ? nr_vk_n : NULL;
+    if (np2 && more && zt && (h->mip || kind == 0)) {
+        if (h->tw != h->tex->w || h->th != h->tex->h) return NULL;
+        f = kind == 0 ? psh ? m == 0 ? nr_cm_n : m == 2 ? nr_cm_nl : NULL : NULL
+          : kind == 1 ? m == 2 ? psh ? nr_vkp_nl : flat ? nr_vkf_nl : NULL : NULL
+          : kind == 2 && !psh && flat && m == 2 ? nr_cutf_nl : NULL;
+    }
+    else if (np2) f = kind == 1 && zt && !psh && !h->mip ? nr_vk_n : NULL;
+    else if (more && zt && m == 2 && kind == 1 && (psh || flat)) f = psh ? nr_vkp_l : nr_vkf_l;
+    else if (more && zt && m == 0 && kind == 0 && psh) f = nr_cm_b;
     else if (kind == 0) f = zt ? psh ? m == 1 ? nr_cm : m == 2 ? nr_cm_l : NULL : m == 1 ? flat ? nr_cmf : nr_cml : m == 2 ? flat ? nr_cmf_l : nr_cml_l : NULL
                                : !psh && flat && m == 1 ? nr_cm_z0 : NULL;
     else if (kind == 1) f = psh ? zt && m == 1 ? nr_vk : NULL : zt ? m == 0 ? nr_vk_b : m == 1 ? nr_vkl : nr_vk_l : m == 0 ? nr_vk_b0 : m == 1 ? nr_vk_z0 : NULL;
@@ -5769,6 +5825,9 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
     const bool own = sOwnTri;
     if (sOwnFast < 0) { const char *e = getenv(HH_ENV("OWNFAST")); sOwnFast = e && e[0] == '1'; } /* off since the t10 Bench (0.25 ms slower on) */
     const bool ownfast = sOwnFast > 0; /* GE_OWNFAST: own_row */
+#if defined(HH_CM_NEON)
+    if (sOwnVec < 0) { const char *e = getenv(HH_ENV("OWNVEC")); sOwnVec = !(e && e[0] == '0'); } /* GE_OWNVEC: own_row4 */
+#endif
     if (own) {
         const float s = area > 0.0f ? 1.0f : -1.0f;
         own_edge(&oe.e[0], v1, v2, s); own_edge(&oe.e[1], v2, v0, s); own_edge(&oe.e[2], v0, v1, s);
@@ -6315,7 +6374,8 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
             else if (own) { /* GE_FILLRULE, as TRI_ROW_ENDS */
                 const float py = y + 0.5f;
                 xs = xs > minx ? xs - 1 : minx; xe = xe < maxx ? xe + 1 : maxx;
-                if (ownfast) own_row(&oe, py, &xs, &xe);
+                if (sOwnVec > 0) own_row4(&oe, py, &xs, &xe);
+                else if (ownfast) own_row(&oe, py, &xs, &xe);
                 else {
                     while (xs < xe && !own_px(&oe, xs, py)) xs++;
                     while (xe > xs && !own_px(&oe, xe - 1, py)) xe--;
