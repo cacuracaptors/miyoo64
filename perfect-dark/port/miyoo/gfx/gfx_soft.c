@@ -1555,38 +1555,6 @@ static inline __attribute__((always_inline)) void own_row(const OwnTri *t, float
     *pxs = xs; *pxe = xe;
 }
 
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
-/* PD_OWNVEC (2026-12-30, cacuracaptors, MIT; default 1): own_px's ends of a row, the first four pixels from each side
- * tested together: the same expressions on the same values, one move to the core a row instead of one or two a pixel
- * and edge (the A7 waits for the VFP at each). An end further in goes on pixel by pixel. */
-static int sOwnVec SAVESTATE_EXCLUDE = -1;
-static inline __attribute__((always_inline)) void own_row4(const OwnTri *t, float py, int *pxs, int *pxe) {
-    static const float kL[4] = { 0.0f, 1.0f, 2.0f, 3.0f }, kR[4] = { 0.0f, -1.0f, -2.0f, -3.0f };
-    int xs = *pxs, xe = *pxe;
-    if (xs >= xe) return;
-    const float32x4_t xl = vaddq_f32(vdupq_n_f32((float)xs + 0.5f), vld1q_f32(kL)), xr = vaddq_f32(vdupq_n_f32((float)(xe - 1) + 0.5f), vld1q_f32(kR));
-    const float32x4_t zero = vdupq_n_f32(0.0f);
-    uint32x4_t ml = vdupq_n_u32(~0u), mr = ml;
-    for (int i = 0; i < 3; i++) {
-        const OwnEdge *const o = &t->e[i];
-        const float32x4_t opx = vld1q_dup_f32(&o->px), oey = vld1q_dup_f32(&o->ey), osg = vld1q_dup_f32(&o->sg);
-        const float32x4_t rb = vmulq_f32(vsubq_f32(vdupq_n_f32(py), vld1q_dup_f32(&o->py)), vld1q_dup_f32(&o->ex));
-        const float32x4_t el = vsubq_f32(vmulq_f32(vsubq_f32(xl, opx), oey), rb), er = vsubq_f32(vmulq_f32(vsubq_f32(xr, opx), oey), rb);
-        uint32x4_t kl = vcgtq_f32(vmulq_f32(el, osg), zero), kr = vcgtq_f32(vmulq_f32(er, osg), zero);
-        if (o->tie) { kl = vorrq_u32(kl, vceqq_f32(el, zero)); kr = vorrq_u32(kr, vceqq_f32(er, zero)); }
-        ml = vandq_u32(ml, kl); mr = vandq_u32(mr, kr);
-    }
-    const uint32x2_t m = vreinterpret_u32_u8(vmovn_u16(vcombine_u16(vmovn_u32(ml), vmovn_u32(mr))));
-    const uint64_t b = vget_lane_u64(vreinterpret_u64_u32(m), 0);
-    const uint32_t bl = (uint32_t)b, br = (uint32_t)(b >> 32);
-    if (bl) xs += __builtin_ctz(bl) >> 3;
-    else { xs += 4; while (xs < xe && !own_px(t, xs, py)) xs++; }
-    if (xs >= xe) { *pxs = *pxe = xe; return; }
-    if (br) xe -= __builtin_ctz(br) >> 3;
-    else { xe -= 4; while (xe > xs && !own_px(t, xe - 1, py)) xe--; }
-    *pxs = xs; *pxe = xe > xs ? xe : xs;
-}
-#endif
 /* Span rasterizer. Per row: solve the three half-plane constraints for an
  * x-interval (no per-pixel inside tests), then walk the span with
  * incrementally stepped z / shade / (u/w, v/w, 1/w). Perspective division
@@ -5825,9 +5793,6 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
     const bool own = sOwnTri;
     if (sOwnFast < 0) { const char *e = getenv(HH_ENV("OWNFAST")); sOwnFast = e && e[0] == '1'; } /* off since the t10 Bench (0.25 ms slower on) */
     const bool ownfast = sOwnFast > 0; /* GE_OWNFAST: own_row */
-#if defined(HH_CM_NEON)
-    if (sOwnVec < 0) { const char *e = getenv(HH_ENV("OWNVEC")); sOwnVec = !(e && e[0] == '0'); } /* PD_OWNVEC: own_row4 */
-#endif
     if (own) {
         const float s = area > 0.0f ? 1.0f : -1.0f;
         own_edge(&oe.e[0], v1, v2, s); own_edge(&oe.e[1], v2, v0, s); own_edge(&oe.e[2], v0, v1, s);
@@ -6374,8 +6339,7 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
             else if (own) { /* GE_FILLRULE, as TRI_ROW_ENDS */
                 const float py = y + 0.5f;
                 xs = xs > minx ? xs - 1 : minx; xe = xe < maxx ? xe + 1 : maxx;
-                if (sOwnVec > 0) own_row4(&oe, py, &xs, &xe);
-                else if (ownfast) own_row(&oe, py, &xs, &xe);
+                if (ownfast) own_row(&oe, py, &xs, &xe);
                 else {
                     while (xs < xe && !own_px(&oe, xs, py)) xs++;
                     while (xe > xs && !own_px(&oe, xe - 1, py)) xe--;
