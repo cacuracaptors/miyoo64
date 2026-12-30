@@ -569,6 +569,49 @@ static void box_cache_compact(uint32_t now, uint32_t age) {
         sBoxHash[h] = (uint16_t)(i + 1);
     }
 }
+/* PD_PATHS=1 (tests, 2026-12-30): which way every triangle and 2D sprite is drawn, and what kept it off the fast rows --
+ * triangles, rows and pixels by path and by the state that decides it, the area filter's row cache hits and why a row was
+ * not in it. A PATHS block in the log every 600 frames. Without it: one test a triangle. */
+static int sPaths SAVESTATE_EXCLUDE = -1;
+#define PATH_N 512
+static struct { uint32_t key, tris, rows, px; } sPathT[PATH_N] SAVESTATE_EXCLUDE;
+static uint32_t sPathBox[8] SAVESTATE_EXCLUDE; /* rows asked, found, filtered (pixels), misses: new, other gen, other place, other step; compactions */
+static __attribute__((noinline)) void path_note(uint32_t key, uint32_t rows, uint32_t px) {
+    key |= 0x80000000u;
+    for (uint32_t h = (key * 0x9E3779B1u) >> 23, n = 0; n < PATH_N; n++, h = (h + 1) & (PATH_N - 1)) {
+        uint32_t k = __atomic_load_n(&sPathT[h].key, __ATOMIC_RELAXED);
+        if (k == 0 && __atomic_compare_exchange_n(&sPathT[h].key, &k, key, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) k = key;
+        if (k != key) continue;
+        __atomic_fetch_add(&sPathT[h].tris, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&sPathT[h].rows, rows, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&sPathT[h].px, px, __ATOMIC_RELAXED);
+        return;
+    }
+}
+static void path_frame(void) { /* once a picture */
+    static uint32_t n;
+    if (sPaths < 0) { const char *e = getenv("PD_PATHS"); sPaths = e && e[0] == '1'; }
+    if (sPaths <= 0 || ++n % 600) return;
+    static const char *const kPath[8] = { "nr", "qrow8", "qrow", "hotvk", "hotblend", "hotrow", "GERAL", "2D" };
+    static const char *const kBit[24] = { "vk", "alpha", "ztest", "dmask", "flat", "persp", "tex", "bil", "mip", "nlod", "pshade", "texa", "zbias", "np2",
+                                         "t16", "mirror", "texadd", "lerp", "own", "cvg", "a_tex", "a_in", "rowz", "ui" };
+    static const char *const k2d[8] = { "solid", "solid blend", "box 2 ways", "box row", "bilinear", "nearest row", "pixel by pixel", "flipped" };
+    port_log_always("PATHS frame %u, a frame: path | triangles rows pixels | state\n", n);
+    for (int k = 0; k < 48; k++) {
+        int b = -1; char t[256]; int l = 0;
+        for (int i = 0; i < PATH_N; i++) if (sPathT[i].key && (b < 0 || sPathT[i].px + 24u * sPathT[i].rows > sPathT[b].px + 24u * sPathT[b].rows)) b = i;
+        if (b < 0) break;
+        const uint32_t key = sPathT[b].key; const int pa = (int)(key >> 24) & 7;
+        t[0] = 0;
+        if (pa == 7) l = snprintf(t, sizeof t, "%s%s", k2d[key & 7], key & 8 ? " (sprites modulated)" : "");
+        else for (int i = 0; i < 24; i++) if (key & (1u << i)) l += snprintf(t + l, sizeof t - (size_t)l, " %s", kBit[i]);
+        port_log_always("PATHS %-8s | %6.1f %7.1f %8.0f |%s\n", kPath[pa], sPathT[b].tris / 600.0, sPathT[b].rows / 600.0, sPathT[b].px / 600.0, t);
+        sPathT[b].key = 0;
+    }
+    port_log_always("PATHS box cache: rows %.1f found %.1f filtered px %.0f | missed: new %.1f, texture rewritten %.1f, other place %.1f, other step %.1f | compactions %.2f\n",
+                    sPathBox[0] / 600.0, sPathBox[1] / 600.0, sPathBox[2] / 600.0, sPathBox[3] / 600.0, sPathBox[4] / 600.0, sPathBox[5] / 600.0, sPathBox[6] / 600.0, sPathBox[7] / 600.0);
+    memset(sPathT, 0, sizeof sPathT); memset(sPathBox, 0, sizeof sPathBox);
+}
 /* box_row through the cache: the row's texels (into tmp only when the cache is off). */
 static const uint32_t *box_row_cached(uint32_t *tmp, int n, uint32_t texid, const void *px, bool t16, int rowbase,
                                       int32_t uf, int32_t duf, int tw, int ws, int mu, bool premul) {
@@ -592,10 +635,22 @@ static const uint32_t *box_row_cached(uint32_t *tmp, int n, uint32_t texid, cons
         BoxEnt *b = &sBoxEnt[e - 1];
         if (b->px == key && b->rowbase == rowbase && b->uf == uf && b->duf == duf && b->misc == misc && b->gen == gen) {
             b->frame = now;
+            if (sPaths > 0) { sPathBox[0]++; sPathBox[1]++; }
             return &sBoxPx[b->off];
         }
     }
+    if (sPaths > 0) {
+        int why = 3;
+        for (uint32_t i = 0; i < sBoxN; i++) {
+            const BoxEnt *b = &sBoxEnt[i];
+            if (b->px != key || b->rowbase != rowbase) continue;
+            why = b->gen != gen ? 4 : b->duf != duf ? 6 : 5;
+            if (why == 4) break;
+        }
+        sPathBox[0]++; sPathBox[2] += (uint32_t)n; sPathBox[why]++;
+    }
     if (sBoxUsed + (uint32_t)n > BOXC_PX || sBoxN >= BOXC_ENTS) {
+        if (sPaths > 0) sPathBox[7]++;
         box_cache_compact(now, 1);
         if (sBoxUsed + (uint32_t)n > BOXC_PX || sBoxN >= BOXC_ENTS) box_cache_compact(now, 0);
         if (sBoxUsed + (uint32_t)n > BOXC_PX || sBoxN >= BOXC_ENTS) box_cache_clear();
@@ -6167,6 +6222,17 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
         qk0 = vdupq_n_f32(ka0); qk1 = vdupq_n_f32(ka1); qk2 = vdupq_n_f32(ka2);
         qp0 = qr.p0; qp1 = qr.p1; qp2 = qr.p2; qc0 = qr.c0; qc1 = qr.c1; qc2 = qr.c2; }
 #endif
+    uint32_t path = 0;
+    if (__builtin_expect(sPaths > 0, 0)) {
+        const int pa = nr ? 0 : srow || (qrow && qrow8_on()) || (leanrow && hotvk && !nr && qrow8_on() && !mip) ? 1 : qrow ? 2 : hotvk ? 3 : hotblend ? 4 : hotrow || hotnoz ? 5 : 6;
+        path = (uint32_t)pa << 24 | (uint32_t)vk | (uint32_t)(sUseAlpha != 0) << 1 | (uint32_t)(ztest != 0) << 2 | (uint32_t)dmask << 3 | (uint32_t)flat << 4 |
+               (uint32_t)persp << 5 | (uint32_t)(tex != NULL) << 6 | (uint32_t)(tex && gfx_soft_bilinear) << 7 | (uint32_t)mip << 8 | (uint32_t)(sTexLod != 0) << 9 |
+               (uint32_t)pshade << 10 | (uint32_t)(rgb_texa != 0) << 11 | (uint32_t)(zbias != 0) << 12 |
+               (uint32_t)(tex && ((tex->w & (tex->w - 1)) || (tex->h & (tex->h - 1)))) << 13 | (uint32_t)t16 << 14 |
+               (uint32_t)(tex && ((tex->wrap_s != WRAP_REPEAT && tex->wrap_s != WRAP_CLAMP) || (tex->wrap_t != WRAP_REPEAT && tex->wrap_t != WRAP_CLAMP))) << 15 |
+               (uint32_t)texadd << 16 | (uint32_t)(sTexLerp != 0) << 17 | (uint32_t)own << 18 | (uint32_t)(cvg_nb != 0) << 19 | (uint32_t)(a_tex != 0) << 20 |
+               (uint32_t)(a_in != 0) << 21 | (uint32_t)rowz << 22 | (uint32_t)(sUiMode != 0) << 23;
+    }
     if (sFastRows < 0) { const char *e = getenv(HH_ENV("FASTROWS")); sFastRows = e && e[0] == '1'; } /* default off (2026-10-10) */
     if (sFastRows > 0 && !zbias && !eskip && sLeanRow && (hotrow || hotnoz || hotblend || (hotvk && sLeanVk))) { /* GE_FASTROWS */
         FastRows fr;
@@ -6820,6 +6886,7 @@ static int raster_tri_body(const SoftVtx *v0, const SoftVtx *v1, const SoftVtx *
 #undef sUseAlpha
 #undef sCvgMixed
 #endif
+    if (__builtin_expect(sPaths > 0, 0)) path_note(path, yend > y0 ? (uint32_t)(yend - y0) : 0u, tri_px);
     return (int)tri_px;
 }
 
@@ -8114,6 +8181,15 @@ void gfx_scegu_draw_triangles_2d(float buf_vbo[], size_t buf_vbo_len, size_t num
         const bool r2dbil = mag2 && !boxc && !boxf && row2d_bil_ok(t16, ws2, wt2, mu, mv);
         const bool r2d = tex && (boxc || r2dbil || (!mag2 && !boxf)) && !(rgb_tex && rgb_in && sTexLerp && !texel_is_pixel) && row2d_on();
 #endif
+        if (sPaths > 0 && cx1 > cx0 && cy1 > cy0) {
+#if defined(HH_CM_NEON)
+            const bool fast = r2d;
+#else
+            const bool fast = false;
+#endif
+            const uint32_t w = !tex ? (use_alpha && ca < 255 ? 1u : 0u) : !fast && !(boxc && texel_is_pixel) && !plain ? 6u : boxcv ? 2u : boxc ? 3u : mag2 ? 4u : 5u;
+            path_note(7u << 24 | w | (tex && !texel_is_pixel ? 8u : 0u), (uint32_t)(cy1 - cy0), (uint32_t)((cy1 - cy0) * (cx1 - cx0)));
+        }
         for (int y = cy0; y < cy1; y++) {
             uint32_t *row = &sFB[y * sW];
             if (!tex) { /* solid rect */
@@ -9132,7 +9208,7 @@ static void fill_edge_strip(void) {
         }
     }
 }
-static void gfx_soft_end_frame(void) { PEND_FLUSH();
+static void gfx_soft_end_frame(void) { PEND_FLUSH(); path_frame();
     def_resolve_all();
     if (sDefRest > 0) sDefRest--;
     else if (sDefMarkPx && sDefDrawPx * 8u > sDefMarkPx * def_frac()) sDefRest = DEF_REST;
