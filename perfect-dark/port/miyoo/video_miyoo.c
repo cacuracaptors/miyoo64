@@ -17,6 +17,7 @@
 #include "bss.h"
 #include "config.h"
 #include "system.h"
+#include "kit/savestate.h"
 #include "gfx/gfx_pc.h"
 #include "gfx/gfx_rendering_api.h"
 #include "gfx/gfx_window_manager_api.h"
@@ -92,6 +93,80 @@ s32 videoInit(void)
 	return 0;
 }
 
+/* PD_PIPE=1 (2026-12-10, on the picture queue 2026-12-30; cacuracaptors, MIT): the N64's pipeline. The renderer runs
+ * each frame on the second core's worker thread (renderJob) while the game thread runs the next frame's logic and builds
+ * its display list; at videoEndFrame the game thread waits for the frame in flight, helping it meanwhile
+ * (gfx_soft_pipe_help), and hands the new frame over. One frame in flight, as gfxSwapBuffers' two display list and vertex
+ * buffers allow. Anything that reads the renderer, or writes data the frame in flight reads, from the game thread waits
+ * for it first (videoPipeSync). All of this is the running process's, not a state's. */
+static s32 sPipe SAVESTATE_EXCLUDE = -1;
+static volatile int sPipeDone SAVESTATE_EXCLUDE;
+static s32 sPipeBusy SAVESTATE_EXCLUDE;
+#define PIPE_LISTS 4
+static Gfx *sPipeCmds[PIPE_LISTS] SAVESTATE_EXCLUDE, *sPipeJob[PIPE_LISTS] SAVESTATE_EXCLUDE;
+static s32 sPipeN SAVESTATE_EXCLUDE, sPipeJobN SAVESTATE_EXCLUDE;
+static volatile u64 sPipeRenderUs SAVESTATE_EXCLUDE;
+static u64 sPipeWaitUs SAVESTATE_EXCLUDE;
+static __thread s32 tlRenderer; /* on the renderer's thread */
+/* Video.Pipeline (pd.ini, and "Pipelined Rendering" on the game's Video page; default 0): the picture shows one frame
+ * later for a faster frame. PD_PIPE=0/1 in launch.sh wins over it. Switched between two frames. The setting too stays out
+ * of the states: a state saved with it on may be loaded with it off. */
+static s32 vidPipeline SAVESTATE_EXCLUDE = 0;
+static s32 sPipeExitHook SAVESTATE_EXCLUDE;
+s32 videoGetPipeline(void) { return vidPipeline; }
+void videoSetPipeline(s32 on) { vidPipeline = on != 0; }
+void videoPipeSync(void)
+{
+	if (!sPipeBusy || tlRenderer) return;
+	extern void gfx_soft_pipe_help(volatile int *done), gfx_soft_thread_load(void);
+	extern void miyoo_worker_wait(void);
+	const u64 t0 = sysGetMicroseconds();
+	gfx_soft_pipe_help(&sPipeDone);
+	miyoo_worker_wait();
+	gfx_soft_thread_load();
+	sPipeBusy = 0;
+	sPipeWaitUs += sysGetMicroseconds() - t0;
+}
+static s32 pipeWant(void)
+{
+	extern int miyoo_worker_ready(void);
+	const char *e = getenv("PD_PIPE");
+	return (e && e[0] ? e[0] == '1' : vidPipeline != 0) && miyoo_worker_ready();
+}
+static void pipeApply(void) /* at a frame's start: the frame in flight finished first, then the new mode */
+{
+	extern void gfx_soft_pipe_set(int on);
+	const s32 want = pipeWant();
+	if (want == sPipe) return;
+	videoPipeSync();
+	sPipe = want;
+	gfx_soft_pipe_set(want);
+	sysLogPrintf(LOG_NOTE, "video: pipelined rendering %s", want ? "on (the renderer on the second core, one frame in flight)" : "off");
+	if (want && !sPipeExitHook) { sPipeExitHook = 1; atexit(videoPipeSync); } /* (no frame left drawing while the program ends) */
+}
+static void renderJob(void *unused)
+{
+	extern void gfx_soft_thread_load(void), gfx_soft_thread_save(void), pdToolsFrame(void);
+	const u64 t0 = sysGetMicroseconds();
+	(void)unused;
+	tlRenderer = 1;
+	gfx_soft_thread_load();
+	gfx_start_frame();
+	for (s32 i = 0; i < sPipeJobN; i++) gfx_run(sPipeJob[i]);
+	gfx_end_frame();
+	pdToolsFrame();
+	gfx_soft_thread_save();
+	sPipeRenderUs = sysGetMicroseconds() - t0;
+	__atomic_store_n(&sPipeDone, 1, __ATOMIC_RELEASE);
+}
+/* the kit's savestate.c, before a state is written or read: no frame in flight, and the render state in the game's memory */
+void gfx_savestate_quiesce(void)
+{
+	extern void gfx_soft_state_keep(void);
+	videoPipeSync();
+	gfx_soft_state_keep();
+}
+
 void videoStartFrame(void)
 {
 	if (initDone) {
@@ -104,13 +179,22 @@ void videoStartFrame(void)
 		perfLastStart = now;
 		frameRenderUs = 0;
 		submitT0 = now;
-		gfx_start_frame();
-		frameRenderUs += sysGetMicroseconds() - submitT0;
+		pipeApply();
+		sPipeN = 0;
+		if (sPipe <= 0) { /* (else the renderer's start comes with the frame, at videoEndFrame) */
+			gfx_start_frame();
+			frameRenderUs += sysGetMicroseconds() - submitT0;
+		}
 	}
 }
 
 void videoSubmitCommands(Gfx *cmds)
 {
+	if (initDone && sPipe > 0) {
+		if (sPipeN < PIPE_LISTS) sPipeCmds[sPipeN++] = cmds;
+		else sysLogPrintf(LOG_WARNING, "video: PD_PIPE: more than %d display lists in a frame, one dropped", PIPE_LISTS);
+		return;
+	}
 	if (initDone) {
 		const u64 t0 = sysGetMicroseconds();
 		gfx_run(cmds);
@@ -123,7 +207,21 @@ void videoEndFrame(void)
 	if (!initDone) {
 		return;
 	}
-	{
+	if (sPipe > 0) {
+		extern void gfx_soft_thread_save(void);
+		extern void miyoo_worker_run(void (*fn)(void *), void *arg);
+		videoPipeSync(); /* the frame in flight */
+		sPipeJobN = sPipeN;
+		for (s32 i = 0; i < sPipeN; i++) sPipeJob[i] = sPipeCmds[i];
+		sPipeN = 0;
+		gfx_soft_thread_save();
+		__atomic_store_n(&sPipeDone, 0, __ATOMIC_RELEASE);
+		sPipeBusy = 1;
+		frameRenderUs = sPipeRenderUs; /* (PERF: the last frame the renderer finished) */
+		g_PerfSleepUs += sPipeWaitUs; /* (PERF's "pace": the game thread's waits, the help in them) */
+		sPipeWaitUs = 0;
+		miyoo_worker_run(renderJob, NULL);
+	} else {
 		const u64 t0 = sysGetMicroseconds();
 		gfx_end_frame();
 		/* PD_SLOWFRAME=<ms> (tests): every frame takes at least that long (the audio check) */
@@ -136,8 +234,9 @@ void videoEndFrame(void)
 		frameRenderUs += sysGetMicroseconds() - t0;
 	}
 	{
-		extern void pdToolsFrame(void); /* pd_tools.c: PD_PROF, PD_FRAMEHASH, PD_SHOTS */
-		pdToolsFrame();
+		extern void pdToolsFrame(void), pdToolsGameFrame(void); /* pd_tools.c: PD_PROF, PD_FRAMEHASH, PD_SHOTS; PD_PAD_EXIT */
+		if (sPipe <= 0) pdToolsFrame();
+		pdToolsGameFrame();
 	}
 	perfRenderUs += frameRenderUs;
 	if (frameRenderUs > perfMaxRenderUs) perfMaxRenderUs = frameRenderUs;
@@ -217,7 +316,7 @@ void videoEndFrame(void)
 		}
 		if ((long)frames == saveAt) savestate_request_save(1);
 		if ((long)frames == loadAt) savestate_request_load(1);
-		{ extern void gfx_soft_state_keep(void); gfx_soft_state_keep(); }
+		if (sPipe <= 0) { extern void gfx_soft_state_keep(void); gfx_soft_state_keep(); } /* (else gfx_savestate_quiesce) */
 		savestate_check();
 	}
 	{
@@ -265,7 +364,7 @@ void videoSetCenterWindow(s32 center) { (void)center; }
  * under the PC port's keys. Texture filtering: 0 nearest, 1 bilinear, 2 (three point) as bilinear. */
 static s32 texFilter = 1;
 static f32 vidGlareBrightness = 1.f, vidOverexposureScale = 1.f;
-static void applyTexFilter(void) { extern int gfx_soft_bilinear; gfx_soft_bilinear = texFilter != 0; }
+static void applyTexFilter(void) { videoPipeSync(); extern int gfx_soft_bilinear; gfx_soft_bilinear = texFilter != 0; }
 u32 videoGetTextureFilter(void) { return texFilter; }
 s32 videoGetTextureFilter2D(void) { return 1; }
 u32 videoGetAnisotropicFilter(void) { return 0; }
@@ -346,6 +445,7 @@ void videoSetFramebuffer(s32 target) { (void)target; }
 void videoResetFramebuffer(void) {}
 void videoCopyFramebuffer(s32 dst, s32 src, s32 left, s32 top)
 {
+	videoPipeSync();
 	extern void gfx_soft_read_rgba16(int x, int y, int w, int h, uint8_t *dst);
 	int w, h;
 	uint8_t *px = videoFbPixels(dst, &w, &h);
@@ -357,9 +457,10 @@ s32 videoFramebuffersSupported(void) { return 0; }
 
 /* The texture cache keys by content (gfx_pc.c), so freed or reused texture memory never serves
  * stale pixels: these need nothing. */
-void videoResetTextureCache(void) {}
-void videoFreeCachedTexture(const void *texptr) { (void)texptr; }
-void videoFreeCachedTextures(const void *start, const void *end) { (void)start; (void)end; }
+/* (PD_PIPE: the game calls these where it reuses texture or model memory: the frame in flight first) */
+void videoResetTextureCache(void) { videoPipeSync(); }
+void videoFreeCachedTexture(const void *texptr) { (void)texptr; videoPipeSync(); }
+void videoFreeCachedTextures(const void *start, const void *end) { (void)start; (void)end; videoPipeSync(); }
 
 void videoShutdown(void) {}
 
@@ -370,6 +471,7 @@ u32 videoBlurGen(void) { return sBlurGen; }
 
 void videoCaptureBlur(u8 *dst, s32 w, s32 h)
 {
+	videoPipeSync();
 	sBlurGen++;
 	extern uint32_t *gfx_soft_get_framebuffer(int *w, int *h);
 	int fw = 0, fh = 0;
@@ -402,6 +504,7 @@ void videoCaptureBlur(u8 *dst, s32 w, s32 h)
 PD_CONSTRUCTOR static void videoConfigInit(void)
 {
 	configRegisterInt("Video.TextureFilter", &texFilter, 0, 2);
+	configRegisterInt("Video.Pipeline", &vidPipeline, 0, 1);
 	configRegisterFloat("Video.GlareBrightness", &vidGlareBrightness, 0.f, 1.f);
 	configRegisterFloat("Video.OverexposureScale", &vidOverexposureScale, 0.f, 1.f);
 }
