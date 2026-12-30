@@ -9,6 +9,7 @@
 static unsigned char *rd(const char *p,int*w,int*h){FILE*f=fopen(p,"rb");if(!f)return 0;int m;if(fscanf(f,"P6 %d %d %d",w,h,&m)!=3){fclose(f);return 0;}fgetc(f);unsigned char*d=malloc(*w**h*3);if(fread(d,3,*w**h,f)==0){}fclose(f);return d;}
 int main(int c,char**v){
  stbi_write_png_compression_level=9;
+ if(!strcmp(v[1],"dif")){for(int i=2;i+1<c;i+=2){int w,h;unsigned char*a=rd(v[i],&w,&h),*b=rd(v[i+1],&w,&h);if(!a||!b)continue;int n=0,g=0,m=0,x0=w,x1=0,y0=h,y1=0,q=0;for(int k=0;k<w*h;k++){int d=0;for(int j=0;j<3;j++){int t=abs(a[k*3+j]-b[k*3+j]);if(t>d)d=t;}if(d){n++;if(d>16)g++;if(d>m)m=d;int x=k%w,y=k/w;if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;if(q<6){printf("  (%d,%d) %02x%02x%02x->%02x%02x%02x",x,y,a[k*3],a[k*3+1],a[k*3+2],b[k*3],b[k*3+1],b[k*3+2]);q++;}}}printf("\n%s: dif %d grandes %d max %d x %d-%d y %d-%d\n",v[i],n,g,m,x0,x1,y0,y1);free(a);free(b);}return 0;}
  if(!strcmp(v[1],"hash")){for(int i=2;i<c;i++){int w,h;unsigned char*d=rd(v[i],&w,&h);if(!d)continue;unsigned x=2166136261u;for(int k=0;k<w*h;k++)x=(x^((unsigned)d[k*3]<<16|d[k*3+1]<<8|d[k*3+2]))*16777619u;printf("%s %08x\n",v[i],x);free(d);}return 0;}
  if(!strcmp(v[1],"pisca")){int L=atoi(v[2]),a=atoi(v[4]),b=atoi(v[5]);unsigned char*q[4]={0};int w,h;char p[400];
   for(int n=a;n<=b;n++){free(q[0]);q[0]=q[1];q[1]=q[2];q[2]=q[3];sprintf(p,"%s/frame_%06d.ppm",v[3],n);q[3]=rd(p,&w,&h);if(!q[0]||!q[1]||!q[2]||!q[3])continue;
